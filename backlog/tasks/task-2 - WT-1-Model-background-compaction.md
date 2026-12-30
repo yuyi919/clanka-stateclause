@@ -1,9 +1,11 @@
 ---
 id: TASK-2
 title: WT-1 Model background compaction
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@codex'
 created_date: '2026-12-30T18:50:07Z'
+updated_date: '2026-12-30T19:02:53Z'
 labels: []
 dependencies:
   - TASK-1
@@ -26,3 +28,11 @@ Compaction work may outlive a turn and interact with overflow recovery. The curr
 <!-- DOD:BEGIN -->
 - [ ] #1 Run check, the full suite and drift check. Record independent review and public-entry validation.
 <!-- DOD:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+1. Preserve the per-history behavior of Agent.send. Encode background start, ready/swap, cancellation, overflow priority, and the existing 4/8/16-call cooldown in policies/compaction.sc. Generate XState v6 with pnpm gen:policies.
+2. Exercise deterministic traces against the generated machine. Move orchestration into an Effect 4 service, keeping scoped fibers, incremental history rebasing and progress in the host.
+3. Test Agent and Compaction behavior, including race boundaries. Run drift, check, full tests and build. Document and exercise a public SDK example. Leave independent review to phase 2.
+<!-- SECTION:PLAN:END -->
