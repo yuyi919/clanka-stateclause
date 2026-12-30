@@ -6,13 +6,14 @@ import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Ref from "effect/Ref"
+import * as Schema from "effect/Schema"
 import * as SynchronizedRef from "effect/SynchronizedRef"
 import { initialTransition, transition } from "xstate"
 import {
   type AuditEvent,
   AuditSink,
   type PolicyDecision,
-  type PolicyMode,
+  PolicyMode,
   type PolicyRequest,
   PolicyStore,
 } from "./stateclause/Policy.ts"
@@ -69,6 +70,11 @@ const make = Effect.fnUntraced(function* (options: Options) {
   const calls = yield* Ref.make(0)
   const cells = new Map<string, SynchronizedRef.SynchronizedRef<Breaker>>()
   const { mode, readOnly = false, approve, cooldownMs = 30_000 } = options
+  if (!Schema.is(PolicyMode)(mode) || typeof readOnly !== "boolean") {
+    return yield* Effect.die(
+      new TypeError("Invalid tool guardrail mode or readOnly flag"),
+    )
+  }
   if (!Number.isFinite(cooldownMs) || cooldownMs <= 0) {
     return yield* Effect.die(
       new RangeError("cooldownMs must be finite and positive"),
@@ -260,10 +266,12 @@ export class ToolGuardrail extends Context.Service<ToolGuardrail, Service>()(
     Layer.effect(ToolGuardrail, make(options))
 }
 
-// A built-in or MCP function can be called directly or passed to a worker.
-// Only a host-held function identity under the same registration can reuse
-// its boundary. An argument or a look-alike name cannot opt a handler out.
-const protectedHandlers = new WeakMap<object, Registration>()
+// Only re-use authorization plumbing for an identical registration in
+// the same session. Distinct host layers keep their own restrictions.
+const protectedHandlers = new WeakMap<
+  object,
+  Registration & { readonly bound: Service | undefined }
+>()
 
 export function protect<Args extends Array<unknown>, A, E, R>(
   bound: Service | undefined,
@@ -275,19 +283,31 @@ export function protect<Args extends Array<unknown>, A, E, R>(
     existing?.origin === registration.origin &&
     existing.tool === registration.tool
   ) {
-    return handler
+    if (!bound || existing.bound === bound) return handler
+    if (!existing.bound) {
+      // The first wrapper resolves its service when called.
+      const provided = (...args: Args) =>
+        handler(...args).pipe(Effect.provideService(ToolGuardrail, bound))
+      protectedHandlers.set(provided, { ...registration, bound })
+      return provided
+    }
   }
-  const wrapped = (...args: Args) =>
-    Effect.flatMap(Effect.serviceOption(ToolGuardrail), (active) => {
-      const guard =
-        bound?.mode === "strict"
-          ? bound
-          : (Option.getOrUndefined(active) ?? bound)
-      const invoke = () => handler(...args)
-      return guard
-        ? guard.run(registration, args[0], invoke)
-        : Effect.suspend(invoke)
-    })
-  protectedHandlers.set(wrapped, registration)
+  const wrapped = Effect.fnUntraced(function* (...inputs: Args) {
+    const guard =
+      bound ?? Option.getOrUndefined(yield* Effect.serviceOption(ToolGuardrail))
+    if (!guard || guard.mode === "off") return yield* handler(...inputs)
+
+    // RPC and native callers may retain and mutate their argument during
+    // review. Keep the toolkit's service context, but own the reviewed data.
+    if (guard.mode === "strict" && inputs.length > 0) {
+      inputs[0] = yield* Effect.try({
+        try: () => structuredClone(inputs[0]),
+        catch: () =>
+          "Tool blocked by policy (invalid arguments): " + registration.tool,
+      })
+    }
+    return yield* guard.run(registration, inputs[0], () => handler(...inputs))
+  })
+  protectedHandlers.set(wrapped, { ...registration, bound })
   return wrapped
 }

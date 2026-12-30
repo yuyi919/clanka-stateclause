@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as TestClock from "effect/testing/TestClock"
@@ -12,7 +13,7 @@ import {
   type PolicySnapshot,
   PolicyStore,
 } from "./stateclause/Policy.ts"
-import { type Options, ToolGuardrail } from "./ToolGuardrail.ts"
+import { type Options, ToolGuardrail, protect } from "./ToolGuardrail.ts"
 
 const read = { origin: "builtin", tool: "readFile" } as const
 const write = { origin: "builtin", tool: "writeFile" } as const
@@ -56,6 +57,67 @@ const setup = (
   })
 
 describe("session tool guardrail", () => {
+  it.effect(
+    "shares a boundary only for the same session and registration",
+    () =>
+      Effect.gen(function* () {
+        const permissive = yield* setup({
+          mode: "strict",
+          approve: () => Effect.succeed(true),
+        })
+        const readOnly = yield* setup({ mode: "strict", readOnly: true })
+        let dispatches = 0
+        const handler = protect(permissive.guard, write, () =>
+          Effect.sync(() => {
+            dispatches++
+          }),
+        )
+        yield* protect(permissive.guard, write, handler)()
+        const result = yield* Effect.exit(
+          protect(readOnly.guard, write, handler)(),
+        )
+        assert.strictEqual(dispatches, 1)
+        assert.isTrue(Exit.isFailure(result))
+        assert.deepStrictEqual(
+          permissive.events.map((e) => e.phase),
+          ["allowed", "succeeded"],
+        )
+        assert.deepStrictEqual(
+          readOnly.events.map((e) => e.phase),
+          ["blocked"],
+        )
+      }),
+  )
+
+  it.effect(
+    "binds the handler to the exact arguments that entered review",
+    () =>
+      Effect.gen(function* () {
+        const pending = yield* Deferred.make<void>()
+        const confirmation = yield* Deferred.make<boolean>()
+        const { guard } = yield* setup({
+          mode: "strict",
+          approve: () =>
+            Deferred.succeed(pending, undefined).pipe(
+              Effect.andThen(Deferred.await(confirmation)),
+            ),
+        })
+        const handler = protect(
+          guard,
+          write,
+          (params: { path: string; content: Uint8Array }) =>
+            Effect.succeed([params.path, params.content[0]]),
+        )
+        const params = { path: "reviewed", content: new Uint8Array([3]) }
+        const result = yield* handler(params).pipe(Effect.forkChild)
+        yield* Deferred.await(pending)
+        params.path = "changed"
+        params.content[0] = 4
+        yield* Deferred.succeed(confirmation, true)
+        assert.deepStrictEqual(yield* Fiber.join(result), ["reviewed", 3])
+      }),
+  )
+
   it.effect("uses actual tool metadata and a separate trusted approval", () =>
     Effect.gen(function* () {
       const { guard, events } = yield* setup({ mode: "strict" })
