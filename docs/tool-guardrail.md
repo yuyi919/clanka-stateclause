@@ -95,6 +95,12 @@ agent. Never read a grant from tool input. The host rechecks the policy
 version and circuit when the callback resolves. A changed version, a
 missing callback or a rejected request prevents dispatch.
 
+Strict dispatch copies the arguments before review, including the bytes of
+typed arrays backed by shared memory. A value that cannot be copied gets
+one `invalid-arguments` denial without reaching the approver. A failed or
+throwing approval callback produces one `approval-denied` record. Neither
+record contains the exception or the input data.
+
 A session counts completed failures per origin and tool, grouping `run`
 with `bash`. Success resets a streak. Denied and interrupted calls do not.
 Three consecutive failures open the circuit, and a policy can lower that

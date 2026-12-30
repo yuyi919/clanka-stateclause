@@ -118,6 +118,118 @@ describe("session tool guardrail", () => {
       }),
   )
 
+  it.effect(
+    "records exactly one denial if the approver fails, dies or throws",
+    () =>
+      Effect.gen(function* () {
+        for (const approve of [
+          () => Effect.fail("private failure"),
+          () => Effect.die("private defect"),
+          () => {
+            throw new Error("private exception")
+          },
+        ]) {
+          const { guard, events } = yield* setup({ mode: "strict", approve })
+          const result = yield* Effect.exit(protect(guard, write, unused)())
+          assert.isTrue(Exit.isFailure(result))
+          assert.deepStrictEqual(
+            events.map(({ phase, reason }) => [phase, reason]),
+            [["blocked", "approval-denied"]],
+          )
+          assert.notInclude(JSON.stringify(events), "private")
+        }
+      }),
+  )
+
+  it.effect(
+    "counts invalid arguments as a refusal without admitting them to review",
+    () =>
+      Effect.gen(function* () {
+        let approvals = 0
+        const { guard, events } = yield* setup({
+          mode: "strict",
+          approve: () =>
+            Effect.sync(() => {
+              approvals++
+              return true
+            }),
+        })
+        const handler = protect(guard, write, (params: unknown) =>
+          Effect.succeed(params),
+        )
+        const result = yield* Effect.flip(
+          handler({ body: "private", f: () => 1 }),
+        )
+        assert.include(result, "blocked by policy")
+        assert.strictEqual(approvals, 0)
+        assert.deepStrictEqual(
+          events.map(({ phase, reason, failures }) => [
+            phase,
+            reason,
+            failures,
+          ]),
+          [["blocked", "invalid-arguments", 0]],
+        )
+        assert.notInclude(JSON.stringify(events), "private")
+      }),
+  )
+
+  it.effect(
+    "detaches binary arguments backed by shared memory before review",
+    () =>
+      Effect.gen(function* () {
+        const content = new Uint8Array(new SharedArrayBuffer(1))
+        content[0] = 17
+        const { guard } = yield* setup({
+          mode: "strict",
+          approve: () =>
+            Effect.sync(() => {
+              content[0] = 42
+              return true
+            }),
+        })
+        const handler = protect(
+          guard,
+          write,
+          (input: { content: Uint8Array }) => Effect.succeed(input.content[0]),
+        )
+        assert.strictEqual(yield* handler({ content }), 17)
+      }),
+  )
+
+  it.effect(
+    "resolves a stricter ambient session when reusing a bound handler",
+    () =>
+      Effect.gen(function* () {
+        const owner = yield* setup({
+          mode: "strict",
+          approve: () => Effect.succeed(true),
+        })
+        const other = yield* setup({ mode: "strict", readOnly: true })
+        let count = 0
+        const handler = protect(owner.guard, write, () =>
+          Effect.sync(() => ++count),
+        )
+        const unbound = protect(undefined, write, handler)
+        const result = yield* Effect.exit(
+          unbound().pipe(Effect.provideService(ToolGuardrail, other.guard)),
+        )
+        assert.isTrue(Exit.isFailure(result))
+        assert.strictEqual(count, 0)
+        assert.deepStrictEqual(
+          other.events.map((e) => e.phase),
+          ["blocked"],
+        )
+        assert.isEmpty(owner.events)
+        yield* unbound().pipe(Effect.provideService(ToolGuardrail, owner.guard))
+        assert.strictEqual(count, 1)
+        assert.deepStrictEqual(
+          owner.events.map((e) => e.phase),
+          ["allowed", "succeeded"],
+        )
+      }),
+  )
+
   it.effect("uses actual tool metadata and a separate trusted approval", () =>
     Effect.gen(function* () {
       const { guard, events } = yield* setup({ mode: "strict" })

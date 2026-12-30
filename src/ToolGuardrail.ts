@@ -8,6 +8,7 @@ import * as Option from "effect/Option"
 import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
 import * as SynchronizedRef from "effect/SynchronizedRef"
+import { deserialize, serialize } from "node:v8"
 import { initialTransition, transition } from "xstate"
 import {
   type AuditEvent,
@@ -59,6 +60,7 @@ const [ready] = initialTransition(gate)
 const circuit = implementToolCircuit({})
 const [initial] = initialTransition(circuit)
 type Breaker = typeof initial
+const invalidArguments = Symbol("invalidArguments")
 
 /** The policy uses the original public name. Shell aliases share a circuit. */
 const keyFor = ({ origin, tool }: Registration) =>
@@ -98,12 +100,15 @@ const make = Effect.fnUntraced(function* (options: Options) {
       const snapshot = yield* store.current
       const { policy, version } = snapshot
       const sequence = yield* Ref.updateAndGet(calls, (n) => n + 1)
-      const route = yield* policy.route(request).pipe(
-        Effect.orElseSucceed((): PolicyDecision => ({
-          verdict: "deny",
-          ruleIds: ["evaluation-error"],
-        })),
-      )
+      const invalid = params === invalidArguments
+      const route: PolicyDecision = invalid
+        ? { verdict: "deny", ruleIds: ["invalid-arguments"] }
+        : yield* policy.route(request).pipe(
+            Effect.orElseSucceed((): PolicyDecision => ({
+              verdict: "deny",
+              ruleIds: ["evaluation-error"],
+            })),
+          )
       const event = {
         type: "REQUEST",
         risk: request.risk,
@@ -158,8 +163,9 @@ const make = Effect.fnUntraced(function* (options: Options) {
 
       let current = yield* tick
       let [admission] = transition(gate, ready, event)
-      let reason =
-        admission.value === "Blocked"
+      let reason = invalid
+        ? "invalid-arguments"
+        : admission.value === "Blocked"
           ? readOnly && request.risk !== "low"
             ? "read-only"
             : "policy-denied"
@@ -174,7 +180,13 @@ const make = Effect.fnUntraced(function* (options: Options) {
       ) {
         const ok = yield* Effect.suspend(() =>
           approve({ request, version, decision, params }),
-        ).pipe(Effect.orElseSucceed(() => false))
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.succeed(false),
+          ),
+        )
         // The approver must not keep the breaker locked. A concurrent call
         // could have tripped it, or a hot reload could invalidate the consent.
         const sameVersion = (yield* store.current).version === version
@@ -279,12 +291,12 @@ export function protect<Args extends Array<unknown>, A, E, R>(
   handler: (...args: Args) => Effect.Effect<A, E, R>,
 ): (...args: Args) => Effect.Effect<A, E | string, R> {
   const existing = protectedHandlers.get(handler)
-  if (
+  const sameRegistration =
     existing?.origin === registration.origin &&
     existing.tool === registration.tool
-  ) {
-    if (!bound || existing.bound === bound) return handler
-    if (!existing.bound) {
+  if (sameRegistration) {
+    if (existing.bound === bound) return handler
+    if (!existing.bound && bound) {
       // The first wrapper resolves its service when called.
       const provided = (...args: Args) =>
         handler(...args).pipe(Effect.provideService(ToolGuardrail, bound))
@@ -295,16 +307,22 @@ export function protect<Args extends Array<unknown>, A, E, R>(
   const wrapped = Effect.fnUntraced(function* (...inputs: Args) {
     const guard =
       bound ?? Option.getOrUndefined(yield* Effect.serviceOption(ToolGuardrail))
-    if (!guard || guard.mode === "off") return yield* handler(...inputs)
+    if (
+      !guard ||
+      guard.mode === "off" ||
+      (sameRegistration && existing.bound === guard)
+    ) {
+      return yield* handler(...inputs)
+    }
 
     // RPC and native callers may retain and mutate their argument during
-    // review. Keep the toolkit's service context, but own the reviewed data.
+    // review. V8 serialization copies the bytes of typed array views even
+    // for shared backing memory, which structuredClone would keep shared.
+    // Only clone tool data. The toolkit's service context stays intact.
     if (guard.mode === "strict" && inputs.length > 0) {
-      inputs[0] = yield* Effect.try({
-        try: () => structuredClone(inputs[0]),
-        catch: () =>
-          "Tool blocked by policy (invalid arguments): " + registration.tool,
-      })
+      inputs[0] = yield* Effect.try((): unknown =>
+        deserialize(serialize(inputs[0])),
+      ).pipe(Effect.orElseSucceed(() => invalidArguments))
     }
     return yield* guard.run(registration, inputs[0], () => handler(...inputs))
   })
