@@ -8,3 +8,4 @@ lalph-plan.md
 data/
 .env
 .clanka/
+vendor/.pack-*/

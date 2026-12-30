@@ -14,7 +14,8 @@
     "prepare": "husky && effect-tsgo patch",
     "check": "oxlint -c .oxlintrc.json --fix && pnpm tsc -b tsconfig.json",
     "test": "vitest run",
-    "build": "tsc -b tsconfig.json && tsdown"
+    "build": "tsc -b tsconfig.json && tsdown",
+    "sync:stateclause": "node scripts/sync-stateclause.mjs"
   },
   "files": [
     "dist",
@@ -32,9 +33,11 @@
     "@anthropic-ai/claude-agent-sdk": "^0.3.322",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@silvia-odwyer/photon-node": "^0.3.4",
+    "@stateclause/compiler": "file:vendor/stateclause-compiler.tgz",
     "@vscode/ripgrep": "^1.18.0",
     "chalk": "^6.0.1",
-    "turndown": "^7.2.5"
+    "turndown": "^7.2.5",
+    "xstate": "6.0.0-beta.14"
   },
   "peerDependencies": {
     "@effect/ai-openai": "^4.0.0",
