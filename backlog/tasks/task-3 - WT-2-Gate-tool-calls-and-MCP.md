@@ -5,10 +5,12 @@ status: In Progress
 assignee:
   - '@codex'
 created_date: '2026-12-30T18:50:08Z'
-updated_date: '2026-12-30T19:02:44Z'
+updated_date: '2026-12-30T19:20:37Z'
 labels: []
 dependencies:
   - TASK-1
+documentation:
+  - docs/tool-guardrail.md
 ordinal: 3000
 ---
 
@@ -20,8 +22,8 @@ Scripts and tool transports enter handlers through different paths. Authorizatio
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Generated rules and machine enforce risk, approval, read-only, consecutive failures and cooldown.
-- [ ] #2 Strict, audit and off cover local, worker and MCP calls with safe structured evidence.
+- [x] #1 Generated rules and machine enforce risk, approval, read-only, consecutive failures and cooldown.
+- [x] #2 Strict, audit and off cover local, worker and MCP calls with safe structured evidence.
 <!-- AC:END -->
 
 ## Definition of Done
@@ -34,3 +36,9 @@ Scripts and tool transports enter handlers through different paths. Authorizatio
 <!-- SECTION:PLAN:BEGIN -->
 Classify trusted tool metadata with generated rules. Use the finite machine for read-only, review, execution, outcomes and a clock-driven cooldown. Gate built-ins, extension tools and MCP before I/O. Pin the policy version per call, make the strict floor independent of dynamic documents and check direct, worker and MCP paths for double accounting. Document a public SDK workflow for isolated acceptance.
 <!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Generated independent admission and circuit machines (634d857). The Effect 4 service pins policy versions (3f5a26d). Four boundary tests first failed before wiring and passed at 2e9119c, including real worker and in-memory MCP calls. The RPC suite passed all 5 targeted checks on rerun with the unchanged 2-second watchdog. Two more tests caught reuse across session layers and mutable pending arguments, repaired in ffdd506. A built SDK run returned blocked true, an empty directory and three argument-free JSON audit records. Full-suite checks and independent validation follow.
+<!-- SECTION:NOTES:END -->
