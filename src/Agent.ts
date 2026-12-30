@@ -52,6 +52,7 @@ import * as Deferred from "effect/Deferred"
 import * as Fiber from "effect/Fiber"
 import * as Scope from "effect/Scope"
 import * as Compaction from "./Compaction.ts"
+import { CompactionLifecycle } from "./CompactionLifecycle.ts"
 import {
   ScriptEnd,
   ScriptOutput,
@@ -255,12 +256,11 @@ export const makeWith = Effect.fnUntraced(function* <
   const history = MutableRef.make(Prompt.empty)
   const environment = MutableRef.make(capabilities.environment)
 
-  // Threshold compactions run next to the model calls of the history they
-  // compact, and can outlive the run that started them.
-  const backgroundCompactions = new WeakMap<
-    MutableRef.MutableRef<Prompt.Prompt>,
-    BackgroundCompaction
-  >()
+  // Each agent tree has a lifecycle service. A root or child history keeps
+  // its own policy snapshot across sends.
+  const compactions = yield* CompactionLifecycle.pipe(
+    Effect.provide(CompactionLifecycle.layer),
+  )
 
   const spawn: (opts: {
     /** Identifies the agent's output; the root agent is 0. */
@@ -303,13 +303,6 @@ export const makeWith = Effect.fnUntraced(function* <
     const conversationMode = yield* ConversationMode
     const turnTimeout = yield* TurnTimeout
     const maxRetries = yield* MaxRetries
-    const compactionConfig = yield* Compaction.CompactionConfig
-    // A summarizer on its own `SummarizerModel` builds its model per call. On
-    // this run's model it must not outlive the run, which may close the
-    // model when it ends.
-    const ownSummarizer = Option.isSome(
-      yield* Effect.serviceOption(Compaction.SummarizerModel),
-    )
     let finalSummary = Option.none<string>()
     // `inputTokens.total` from the most recent finish part; undefined until
     // the first response and after every rewrite of the history.
@@ -798,14 +791,6 @@ ${prompt}`,
       }
     })
 
-    // Compaction. `compactWithEvents` applies a successful rewrite and closes
-    // the progress event on every exit: success, failure, timeout, interrupt.
-    let compactionStarted = false
-    const onCompactionStart = (reason: Compaction.CompactionReason) =>
-      Effect.sync(() => {
-        compactionStarted = true
-        maybeSend({ agentId, part: new CompactionStarted({ reason }) })
-      })
     // The AGENTS.md files and skills for the current directory that the
     // history does not have yet. Rendered once per response, after all of
     // its scripts; nothing counts as seen until `applyEnvironmentUpdate` has
@@ -864,191 +849,16 @@ ${prompt}`,
       })
       if (Option.isSome(rewrite)) applyEnvironmentUpdate(rewrite.value.refresh)
     }
-    const compactWithEvents = <E, R>(
-      reason: Compaction.CompactionReason,
-      compaction: Effect.Effect<
-        Option.Option<Compaction.CompactionResult>,
-        E,
-        R
-      >,
-    ) =>
-      Effect.suspend(() => {
-        compactionStarted = false
-        return compaction
-      }).pipe(
-        Effect.flatMap(
-          Option.match({
-            onNone: () => Effect.succeedNone,
-            onSome: (result) =>
-              Effect.map(renderEnvironment({ reset: true }), (refresh) =>
-                Option.some({ prompt: result.prompt, refresh }),
-              ),
-          }),
-        ),
-        Effect.onExit((exit) =>
-          Effect.sync(() => {
-            if (!compactionStarted) return
-            endCompaction(
-              reason,
-              Exit.isSuccess(exit) ? exit.value : Option.none(),
-            )
-          }),
-        ),
-      )
-
-    // A compaction times out once the summarizer has sent nothing for
-    // `turnTimeout`, like a model call, so a long summary that is still
-    // streaming can finish.
-    const withIdleTimeout = <A, E, R>(
-      run: (onActivity: () => void) => Effect.Effect<A, E, R>,
-    ) =>
-      Effect.suspend(() => {
-        let expires = clock.currentTimeMillisUnsafe() + turnTimeoutMs
-        const onActivity = () => {
-          expires = clock.currentTimeMillisUnsafe() + turnTimeoutMs
-        }
-        const timeout = Effect.gen(function* () {
-          while (true) {
-            const remaining = expires - clock.currentTimeMillisUnsafe()
-            if (remaining <= 0) {
-              return yield* new Cause.TimeoutError(
-                `The summarizer sent nothing for ${Duration.format(turnTimeout)}`,
-              )
-            }
-            yield* Effect.sleep(remaining)
-          }
-        })
-        return Effect.raceFirst(run(onActivity), timeout)
-      })
-
-    // Threshold compaction runs in the background, so a model call never
-    // waits for it. `startCompaction` forks one when the threshold fires
-    // and none is running; `settleCompaction` applies a finished one before
-    // the next model call. A failed input is not sent again until a back-off
-    // has passed, so a summary that times out is not retried every turn.
-    // Only a compaction on a `SummarizerModel` outlives the run; any other is
-    // cancelled when the run ends, which does not count as a failure.
-    const state: BackgroundCompaction = backgroundCompactions.get(prompt) ?? {
-      running: undefined,
-      failed: undefined,
-      failures: 0,
-      calls: 0,
-    }
-    backgroundCompactions.set(prompt, state)
-    const startCompaction = Effect.suspend(() => {
-      state.calls++
-      if (
-        state.running !== undefined ||
-        !Compaction.shouldCompact({
-          prompt: prompt.current,
-          contextTokens: lastContextTokens,
-          config: compactionConfig,
-        })
-      ) {
-        return Effect.void
-      }
-      const snapshot = prompt.current
-      const split = Compaction.split(
-        snapshot,
-        compactionConfig.keepRecentTokens,
-      )
-      if (Option.isNone(split)) return Effect.void
-      const { failed } = state
-      if (
-        failed !== undefined &&
-        state.calls < failed.retryAt &&
-        Compaction.sameSummarizerInput(failed.split, split.value)
-      ) {
-        return Effect.void
-      }
-      maybeSend({
-        agentId,
-        part: new CompactionStarted({ reason: "threshold" }),
-      })
-      return withIdleTimeout((onActivity) =>
-        Compaction.compact({
-          prompt: snapshot,
-          reason: "threshold",
-          onActivity,
-        }),
-      ).pipe(
-        Effect.forkIn(ownSummarizer ? agentScope : runScope, {
-          startImmediately: true,
-        }),
-        Effect.map((fiber) => {
-          state.running = {
-            snapshot,
-            split: split.value,
-            outlivesRun: ownSummarizer,
-            fiber,
-          }
-        }),
-      )
-    })
-    // Succeeds with what became of a finished compaction: `applied` when
-    // the history was compacted, `timed-out` when the summarizer went quiet.
-    const settleCompaction = Effect.suspend(
-      (): Effect.Effect<"applied" | "timed-out" | "unchanged"> => {
-        const running = state.running
-        const exit = running?.fiber.pollUnsafe()
-        if (running === undefined || exit === undefined) {
-          return Effect.succeed("unchanged")
-        }
-        state.running = undefined
-        if (Exit.isFailure(exit)) {
-          // Cancelled with the run that started it, not a failure.
-          if (Cause.hasInterruptsOnly(exit.cause)) {
-            endCompaction("threshold", Option.none())
-            return Effect.succeed("unchanged")
-          }
-          state.failures++
-          state.failed = {
-            split: running.split,
-            retryAt: state.calls + 4 * 2 ** (state.failures - 1),
-          }
-          endCompaction("threshold", Option.none())
-          const error = Cause.squash(exit.cause)
-          return Effect.as(
-            Effect.logWarning(
-              "Compaction failed, continuing with the uncompacted prompt",
-              error,
-            ),
-            Cause.isTimeoutError(error) ? "timed-out" : "unchanged",
-          )
-        }
-        state.failures = 0
-        state.failed = undefined
-        // The history may have grown since the compaction started. Anything
-        // else, such as another rewrite, makes the result stale.
-        const next = Option.flatMap(exit.value, (result) =>
-          rebaseCompaction(running.snapshot, prompt.current, result.prompt),
-        )
-        if (Option.isNone(next)) {
-          endCompaction("threshold", Option.none())
-          return Effect.succeed("unchanged")
-        }
-        return Effect.map(renderEnvironment({ reset: true }), (refresh) => {
-          endCompaction(
-            "threshold",
-            Option.some({ prompt: next.value, refresh }),
-          )
-          return "applied" as const
-        })
-      },
-    )
-    // Waits for a threshold compaction in flight to finish, then settles it.
-    const awaitCompaction = Effect.suspend(() =>
-      state.running === undefined
-        ? settleCompaction
-        : Effect.andThen(Fiber.await(state.running.fiber), settleCompaction),
-    )
-    // Cancels a compaction that cannot outlive this run, when the run ends.
-    const cancelRunCompaction = Effect.suspend(() => {
-      const running = state.running
-      if (running === undefined || running.outlivesRun) return Effect.void
-      state.running = undefined
-      endCompaction("threshold", Option.none())
-      return Fiber.interrupt(running.fiber)
+    const compaction = yield* compactions.forRun({
+      history: prompt,
+      agentScope,
+      runScope,
+      turnTimeout,
+      contextTokens: () => lastContextTokens,
+      start: (reason) =>
+        maybeSend({ agentId, part: new CompactionStarted({ reason }) }),
+      refresh: () => renderEnvironment({ reset: true }),
+      end: endCompaction,
     })
 
     // Script execution
@@ -1136,8 +946,7 @@ ${prompt}`,
         if (Option.isSome(finalSummary)) {
           // Before the output closes, so the progress event is closed too.
           // A finished summary is applied rather than lost.
-          yield* settleCompaction
-          yield* cancelRunCompaction
+          yield* compaction.finish
           mailbox.emit = undefined
           yield* Queue.fail(
             output,
@@ -1190,11 +999,7 @@ ${prompt}`,
           }
         }
 
-        // Threshold compaction, next to the model call. One that finished
-        // straight away is applied before the call too.
-        yield* settleCompaction
-        yield* startCompaction
-        yield* settleCompaction
+        yield* compaction.beforeCall
 
         // Per attempt: the parts received, and what they reported.
         // oxlint-disable-next-line typescript/no-explicit-any
@@ -1440,54 +1245,16 @@ ${prompt}`,
             },
           ),
         )
-        // Overflow: compact the whole history once, retry the attempt once,
-        // then fail. `retryOnTimeout` retries a summary that went quiet.
-        const overflowCompaction = (
-          err: AiError.AiError,
-          retryOnTimeout: boolean,
-        ) =>
-          Effect.gen(function* () {
-            discardAttempt()
-            const compacted = yield* compactWithEvents(
-              "overflow",
-              withIdleTimeout((onActivity) =>
-                Compaction.compact({
-                  prompt: prompt.current,
-                  reason: "overflow",
-                  onStart: onCompactionStart,
-                  onActivity,
-                }),
-              ).pipe(
-                Effect.retry({
-                  while: (error) => error._tag === "TimeoutError",
-                  times: retryOnTimeout ? 1 : 0,
-                }),
-                Effect.catchTag("TimeoutError", Effect.die),
-              ),
-            )
-            return Option.isSome(compacted)
-              ? yield* attemptWithImageFallback
-              : yield* err
-          })
+        // Retry only after a successful rewrite. The policy decides whether
+        // to await background work, force a summary, or stop on another 413.
         yield* attemptWithImageFallback.pipe(
-          Effect.catchIf(isOverflow, (err) =>
-            Effect.gen(function* () {
+          Effect.retry({
+            while: (err) => {
+              if (!isOverflow(err)) return Effect.succeed(false)
               discardAttempt()
-              // A threshold summary in flight covers the start of this
-              // history, so it is awaited rather than started over. When it
-              // compacted the history, the call is retried on it first.
-              // After a summary that went quiet, one more quiet summary
-              // fails the turn, so the wait stays at two timeouts.
-              const settled = yield* awaitCompaction
-              const compact = (err: AiError.AiError) =>
-                overflowCompaction(err, settled !== "timed-out")
-              return settled === "applied"
-                ? yield* attemptWithImageFallback.pipe(
-                    Effect.catchIf(isOverflow, compact),
-                  )
-                : yield* compact(err)
-            }),
-          ),
+              return compaction.recover
+            },
+          }),
         )
         appendHistory(Prompt.fromResponseParts(response))
         if (pendingImages.length > 0) {
@@ -1522,6 +1289,7 @@ ${prompt}`,
         })
         return executeScript(script)
       }),
+      Effect.onError(() => compaction.cancel),
       Effect.ensuring(Scope.close(runScope, Exit.void)),
       Effect.ensuring(
         Effect.sync(() => {
@@ -1582,56 +1350,6 @@ export const make: Effect.Effect<
 /** A context-length error, which the overflow path compacts for. */
 const isOverflow = (err: unknown): err is AiError.AiError =>
   AiError.isAiError(err) && Compaction.isContextLengthError(err)
-
-interface RunningCompaction {
-  /** The history the compaction started from. */
-  readonly snapshot: Prompt.Prompt
-  readonly split: Compaction.Split
-  /** Whether it runs on a `SummarizerModel`, which can outlive the run. */
-  readonly outlivesRun: boolean
-  readonly fiber: Fiber.Fiber<
-    Option.Option<Compaction.CompactionResult>,
-    AiError.AiError | Cause.TimeoutError
-  >
-}
-
-interface BackgroundCompaction {
-  running: RunningCompaction | undefined
-  /** The split of the last failure, not sent again before `retryAt`. */
-  failed:
-    { readonly split: Compaction.Split; readonly retryAt: number } | undefined
-  /** Failures in a row, for the back-off. */
-  failures: number
-  /** Model calls on this history so far. */
-  calls: number
-}
-
-/**
- * Apply a compaction of `snapshot` to `current`: the system message of
- * `current`, the compacted messages, then whatever was appended since the
- * snapshot. `None` when `current` does not start with the snapshot.
- */
-const rebaseCompaction = (
-  snapshot: Prompt.Prompt,
-  current: Prompt.Prompt,
-  compacted: Prompt.Prompt,
-): Option.Option<Prompt.Prompt> => {
-  const before = snapshot.content.filter((message) => message.role !== "system")
-  const now = current.content.filter((message) => message.role !== "system")
-  if (
-    now.length < before.length ||
-    before.some((message, i) => message !== now[i])
-  ) {
-    return Option.none()
-  }
-  return Option.some(
-    Prompt.fromMessages([
-      ...current.content.filter((message) => message.role === "system"),
-      ...compacted.content.filter((message) => message.role !== "system"),
-      ...now.slice(before.length),
-    ]),
-  )
-}
 
 interface Mailbox {
   readonly messages: Set<{

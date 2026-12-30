@@ -127,12 +127,16 @@ describe("Compaction policy", () => {
     assert.strictEqual(cancelled.delay, 8)
   })
 
-  it("stays finite when many distinct inputs fail in succession", () => {
+  it("saturates backoff at the largest safe power of two", () => {
     const send = history()
-    for (let i = 0; i < 1100; i++) {
+    // Verify the whole growth sequence, then exercise saturation twice.
+    for (let exponent = 2; exponent <= 54; exponent++) {
       send({ ...threshold, sameInput: false })
-      assert.isTrue(Number.isSafeInteger(send({ type: "FAILED" }).remaining))
+      const failed = send({ type: "FAILED" })
+      assert.strictEqual(failed.remaining, 2 ** Math.min(exponent, 52))
+      assert.strictEqual(failed.delay, 2 ** Math.min(exponent + 1, 52))
     }
+    assert.strictEqual(send({ type: "ROUND" }).remaining, 2 ** 52 - 1)
   })
 
   it("isolates histories and lets only detached work survive a run", () => {
