@@ -1,0 +1,4 @@
+[submodule "vendor/stateclause"]
+	path = vendor/stateclause
+	url = https://github.com/yuyi919/stateclause.git
+	branch = master
