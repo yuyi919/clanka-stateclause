@@ -10,8 +10,9 @@ StateClause document, in this order.
 
 The first applicable document determines the policy. There is no parent
 directory search or rule merging. The user policy path stays under the home
-directory even when `XDG_CONFIG_HOME` changes the model cache location. Use regular UTF-8 files and real policy
-directories. Clanka rejects symlinks at the file or policy directory.
+directory even when `XDG_CONFIG_HOME` changes the model cache location. Use
+regular UTF-8 files and real policy directories. Clanka rejects symlinks at the
+file or policy directory.
 
 ## Try it offline
 
@@ -96,16 +97,14 @@ history and falls through to the next valid origin. Deleting a file removes its
 override. A repair clears the issue on the next read. Revisions advance on
 effective version changes and restart in each store.
 
-To commit an approved change, pass the exact source and the version from the
-snapshot used to prepare it.
+To commit an approved change in the same session, pass the reviewed source
+and the `snapshot.version` used to prepare it to this Effect.
 
 ```ts
-const installed =
-  yield *
-  store.replace({
-    source: approvedSource,
-    expectedVersion: snapshot.version,
-  })
+const install = (approvedSource: string, expectedVersion: string) =>
+  StateClause.PolicyStore.use((store) =>
+    store.replace({ source: approvedSource, expectedVersion }),
+  )
 ```
 
 Writes default to a project override even when the proposal started from the
