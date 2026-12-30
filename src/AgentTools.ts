@@ -2,6 +2,7 @@
  * @since 1.0.0
  */
 /** @effect-diagnostics schemaNumber:off */
+import { rgPath } from "@vscode/ripgrep"
 import { parsePatch, patchChunks } from "./ApplyPatch.ts"
 import * as ExaSearch from "./ExaSearch.ts"
 import * as WebToMarkdown from "./WebToMarkdown.ts"
@@ -878,7 +879,7 @@ export const AgentToolHandlersNoDeps = AgentTools.toLayer(
         args.push(options.pattern)
         const run = Effect.fnUntraced(function* (args: Array<string>) {
           let stream = spawner.streamLines(
-            ChildProcess.make("rg", args, {
+            ChildProcess.make(rgPath, args, {
               cwd,
               stdin: "ignore",
             }),
