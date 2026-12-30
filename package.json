@@ -12,10 +12,12 @@
   },
   "scripts": {
     "prepare": "husky && effect-tsgo patch",
-    "check": "oxlint -c .oxlintrc.json --fix && pnpm tsc -b tsconfig.json",
+    "check": "pnpm run check:policies && oxlint -c .oxlintrc.json --fix && pnpm tsc -b tsconfig.json",
     "test": "vitest run",
     "build": "tsc -b tsconfig.json && tsdown",
-    "sync:stateclause": "node scripts/sync-stateclause.mjs"
+    "sync:stateclause": "node scripts/sync-stateclause.mjs",
+    "gen:policies": "node scripts/gen-policies.mjs",
+    "check:policies": "node scripts/gen-policies.mjs --check"
   },
   "files": [
     "dist",
@@ -67,7 +69,7 @@
   },
   "lint-staged": {
     "*.{ts,tsx}": [
-      "oxlint --fix",
+      "oxlint --fix --no-error-on-unmatched-pattern",
       "prettier --write"
     ],
     "*.{json,md,yml,yaml}": [
