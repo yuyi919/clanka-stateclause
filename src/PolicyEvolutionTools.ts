@@ -18,7 +18,12 @@ import {
   StateClauseRuntime,
 } from "./stateclause/StateClauseRuntime.ts"
 
-const Source = Schema.String.check(Schema.isMaxLength(maxSourceLength))
+// Reject unpaired surrogates before UTF-8 persistence could change the
+// reviewed text into a different policy.
+const Source = Schema.String.check(
+  Schema.isMaxLength(maxSourceLength),
+  Schema.makeFilter((text) => text.isWellFormed() || "Expected valid Unicode"),
+)
 const Origin = Schema.Literals(["builtin", "project", "user"])
 const Validation = Schema.Struct({
   source: Schema.String,
@@ -373,7 +378,8 @@ export const layer = <R = never>({
           before,
           after,
         }) {
-          const current = yield* store.current
+          // A custom store may refresh its snapshot object in place.
+          const current = { ...(yield* store.current) }
           if (version !== current.version) return yield* conflict()
           const offset = current.source.indexOf(before)
           if (

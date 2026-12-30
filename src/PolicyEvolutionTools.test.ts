@@ -259,7 +259,7 @@ const fixture = Effect.fnUntraced(function* (
     readonly rejectWrite?: boolean
   } = {},
 ) {
-  let current: PolicySnapshot = defaultSnapshot
+  let current: PolicySnapshot = { ...defaultSnapshot }
   let writes = 0
   let tests = 0
   const recorded = {
@@ -320,7 +320,7 @@ const fixture = Effect.fnUntraced(function* (
     writes: () => writes,
     tests: () => tests,
     change: (next: Partial<PolicySnapshot>) => {
-      current = { ...current, ...next }
+      Object.assign(current, next)
     },
   }
 })
@@ -380,6 +380,7 @@ describe("host confirmation", () => {
           { ...patch, before: "event" },
           { ...patch, before: "missing" },
           { ...patch, after: patch.before },
+          { ...patch, after: "bad \ud800" },
           { ...patch, steps: [] },
           { ...patch, target: "user" },
           { source: "anything" },
