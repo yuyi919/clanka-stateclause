@@ -75,13 +75,13 @@ function $configToolCircuit(impl: $ToolCircuitImplementations) {
     FAILURE: ({ context, event }: { context: $ToolCircuitContext, event: { type: "FAILURE" } & { generation: number, trip: boolean, untilMs: number } }, enqueue: $Enqueue) => {
     if (($predicate$ToolCircuit$current(event.generation, context.generation) && $predicate$ToolCircuit$exhausted(event.trip, context.failures))) {
     return { target: "#ToolCircuit.Cooling", context: {
-      failures: $finite($finite($field(context, "failures"), "line 71, offset 2567") + $finite(1, "line 71, offset 2567"), "line 71, offset 2567"),
+      failures: $finite($finite($field(context, "failures"), "line 71, offset 2592") + $finite(1, "line 71, offset 2592"), "line 71, offset 2592"),
       untilMs: event.untilMs
     } satisfies globalThis.Partial<$ToolCircuitContext> }
     }
     if ($predicate$ToolCircuit$current(event.generation, context.generation)) {
     return { context: {
-      failures: $finite($finite($field(context, "failures"), "line 72, offset 2690") + $finite(1, "line 72, offset 2690"), "line 72, offset 2690")
+      failures: $finite($finite($field(context, "failures"), "line 72, offset 2715") + $finite(1, "line 72, offset 2715"), "line 72, offset 2715")
     } satisfies globalThis.Partial<$ToolCircuitContext> }
     }
     }
@@ -93,7 +93,7 @@ function $configToolCircuit(impl: $ToolCircuitImplementations) {
     if ($predicate$ToolCircuit$expired(event.nowMs, context.untilMs)) {
     return { target: "#ToolCircuit.Ready", context: {
       failures: 0,
-      generation: $finite($finite($field(context, "generation"), "line 76, offset 2830") + $finite(1, "line 76, offset 2830"), "line 76, offset 2830"),
+      generation: $finite($finite($field(context, "generation"), "line 76, offset 2855") + $finite(1, "line 76, offset 2855"), "line 76, offset 2855"),
       untilMs: 0
     } satisfies globalThis.Partial<$ToolCircuitContext> }
     }

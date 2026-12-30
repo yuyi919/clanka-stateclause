@@ -12,7 +12,7 @@ machine ToolGuardrail {
     | event.origin != "builtin" => "medium"
     | event.tool == "bash" or event.tool == "run" or event.tool == "gh" => "high"
     | event.tool == "subagent" or event.tool == "messageAgent" => "high"
-    | event.tool == "removeFile" => "high"
+    | event.tool == "removeFile" or event.tool == "fetch" => "high"
     | event.tool == "readFile" or event.tool == "ls" or event.tool == "rg" => "low"
     | event.tool == "changeDirectory" or event.tool == "sleep" => "low"
     | event.tool == "listTasks" or event.tool == "taskOutput" or event.tool == "waitTasks" => "low"

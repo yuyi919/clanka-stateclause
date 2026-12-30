@@ -28,6 +28,7 @@ import {
   TaskOwner,
   TaskWatcher,
 } from "./AgentTools.ts"
+import { protect, ToolGuardrail } from "./ToolGuardrail.ts"
 import * as Image from "./Image.ts"
 import { ToolkitRenderer } from "./ToolkitRenderer.ts"
 import * as AgentEnvironment from "./AgentEnvironment.ts"
@@ -402,6 +403,9 @@ const makeLocalWith = Effect.fnUntraced(function* <
     Duration.fromInputUnsafe,
   )
   const excluded = excludedToolNames(options.excludeTools)
+  const guard = Option.getOrUndefined(
+    yield* Effect.serviceOption(ToolGuardrail),
+  )
   const offersFetch = !excluded.has("fetch")
   const BuiltInTools = Toolkit.make(
     ...Object.values(
@@ -436,7 +440,16 @@ const makeLocalWith = Effect.fnUntraced(function* <
         name,
         {
           services: Context.merge(services, handler.context),
-          handler: handler.handler,
+          handler: protect(
+            guard,
+            {
+              tool: name,
+              origin: Object.hasOwn(options.tools?.tools ?? {}, name)
+                ? "custom"
+                : "builtin",
+            },
+            handler.handler,
+          ),
         },
       ] as const
     }),
@@ -513,7 +526,28 @@ const makeLocalWith = Effect.fnUntraced(function* <
         }),
       )
 
-    const taskServices = Context.empty().pipe(
+    const loop = new Map(
+      Object.entries(opts.loopTools ?? {}).map(
+        ([name, handler]) =>
+          [
+            name,
+            protect(
+              guard,
+              {
+                tool: name,
+                origin:
+                  name.includes(".") || name === "searchTools"
+                    ? "mcp"
+                    : "custom",
+              },
+              handler,
+            ),
+          ] as const,
+      ),
+    )
+    const taskServices = (
+      guard ? ToolGuardrail.context(guard) : Context.empty()
+    ).pipe(
       Context.add(TaskCompleter, opts.onTaskComplete),
       Context.add(DirectoryChanger, changeDirectory),
       Context.add(AgentTaskExecutor, {
@@ -549,7 +583,8 @@ const makeLocalWith = Effect.fnUntraced(function* <
               workerData: {
                 source,
                 offersFetch,
-                tools: [...toolNames, ...Object.keys(opts.loopTools ?? {})],
+                gateFetch: guard !== undefined && guard.mode !== "off",
+                tools: [...toolNames, ...loop.keys()],
               } satisfies WorkerData,
             }),
         ),
@@ -575,6 +610,7 @@ const makeLocalWith = Effect.fnUntraced(function* <
 
       const call = (message: Extract<FromWorker, { _tag: "Call" }>) => {
         const entry = toolEntries.get(message.name)
+        const loopHandler = loop.get(message.name)
         const runFork = Effect.runForkWith(
           Context.add(
             entry ? Context.merge(entry.services, taskServices) : taskServices,
@@ -586,13 +622,43 @@ const makeLocalWith = Effect.fnUntraced(function* <
           runFork(
             entry
               ? entry.handler(message.params, {})
-              : // A loop-side tool: its failure is the script's error message.
-                opts.loopTools![message.name]!(message.params).pipe(
-                  Effect.catch((message) => Effect.die(new Error(message))),
-                ),
+              : loopHandler
+                ? loopHandler(message.params).pipe(
+                    Effect.catch((message) => Effect.die(new Error(message))),
+                  )
+                : Effect.die(new Error("Unknown tool: " + message.name)),
           ),
         )
         fiber.addObserver((exit) => respond(message.id, exit))
+      }
+
+      // A Response, its body stream and AbortSignal belong in the worker.
+      // Only admission and the outcome cross this boundary, never a URL,
+      // headers or response content.
+      const fetches = new Map<number, Deferred.Deferred<void, string>>()
+      const startFetch = (id: number) => {
+        if (!offersFetch || !guard || fetches.has(id)) {
+          respond(id, Exit.fail("Fetch is unavailable"))
+          return
+        }
+        const done = Deferred.makeUnsafe<void, string>()
+        fetches.set(id, done)
+        let admitted = false
+        const request = guard.run(
+          { tool: "fetch", origin: "builtin" },
+          undefined,
+          () =>
+            Effect.suspend(() => {
+              admitted = true
+              respond(id, Exit.succeed(undefined))
+              return Deferred.await(done)
+            }),
+        )
+        const fiber = trackFiber(Effect.runForkWith(services)(request))
+        fiber.addObserver((exit) => {
+          fetches.delete(id)
+          if (!admitted) respond(id, exit)
+        })
       }
 
       worker.on("message", (message: FromWorker) => {
@@ -603,6 +669,18 @@ const makeLocalWith = Effect.fnUntraced(function* <
           case "Call":
             call(message)
             break
+          case "FetchStart":
+            startFetch(message.id)
+            break
+          case "FetchEnd": {
+            const done = fetches.get(message.id)
+            if (done)
+              Deferred.doneUnsafe(
+                done,
+                message.ok ? Effect.void : Effect.fail("Fetch failed"),
+              )
+            break
+          }
           case "Done":
             Deferred.doneUnsafe(settled, Effect.void)
             break
@@ -698,16 +776,13 @@ const makeLocalWith = Effect.fnUntraced(function* <
     executeUnsafe: (opts) =>
       Effect.suspend(() => {
         const tool = tools.tools[opts.tool as keyof typeof tools.tools]
-        if (!tool) {
-          return Effect.die(new Error(`Unknown tool: ${opts.tool}`))
-        }
-        const handler = services.mapUnsafe.get(tool.id) as Tool.Handler<string>
-        if (!handler) {
+        const handler = toolEntries.get(opts.tool)
+        if (!handler || !tool) {
           return Effect.die(new Error(`Unknown tool: ${opts.tool}`))
         }
 
         const cwd = (opts.environment ?? startupEnvironment).cwd
-        const taskServices = handler.context.pipe(
+        const taskServices = handler.services.pipe(
           Context.add(TaskCompleter, () => Effect.void),
           Context.add(CurrentDirectory, cwd),
           Context.add(DirectoryChanger, (directory) =>
@@ -1424,6 +1499,7 @@ const prepareScript = (script: string): string => {
 interface WorkerData {
   readonly source: string
   readonly offersFetch: boolean
+  readonly gateFetch: boolean
   readonly tools: ReadonlyArray<string>
 }
 
@@ -1449,6 +1525,8 @@ type FromWorker =
       readonly name: string
       readonly params: unknown
     }
+  | { readonly _tag: "FetchStart"; readonly id: number }
+  | { readonly _tag: "FetchEnd"; readonly id: number; readonly ok: boolean }
   | { readonly _tag: "Done" }
   | { readonly _tag: "Failed"; readonly failure: Failure }
 
@@ -1567,13 +1645,31 @@ function runScriptWorker(load: (id: string) => unknown): void {
     },
   })
 
+  const guardedFetch: typeof fetch = async (...args) => {
+    const id = nextId++
+    await new Promise<void>((resolve, reject) => {
+      pending.set(id, { resolve: () => resolve(), reject })
+      post({ _tag: "FetchStart", id })
+    })
+    let ok = false
+    try {
+      const response = await fetch(...args)
+      ok = response.ok
+      return response
+    } finally {
+      post({ _tag: "FetchEnd", id, ok })
+    }
+  }
+
   const sandbox: Record<string, unknown> = {
     // Matches `inspectOptions`, which the worker source cannot reference.
     console: new Console({
       stdout,
       inspectOptions: { colors: false, compact: true, breakLength: Infinity },
     }),
-    ...(data.offersFetch ? { fetch } : {}),
+    ...(data.offersFetch
+      ? { fetch: data.gateFetch ? guardedFetch : fetch }
+      : {}),
     AbortSignal,
     AbortController,
     TextEncoder,

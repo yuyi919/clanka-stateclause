@@ -2,6 +2,7 @@
  * @since 1.0.0
  */
 /** @effect-diagnostics schemaNumber:off */
+import { protect, ToolGuardrail } from "./ToolGuardrail.ts"
 import { rgPath } from "@vscode/ripgrep"
 import { parsePatch, patchChunks } from "./ApplyPatch.ts"
 import * as ExaSearch from "./ExaSearch.ts"
@@ -310,6 +311,7 @@ export class CommandLimits extends Context.Reference<{
  */
 export const makeBashTool = (timeout: Duration.Duration) =>
   Tool.make("bash", {
+    failure: Schema.String,
     description: "Run a bash command and return a task.",
     parameters: Schema.Struct({
       command: Schema.String,
@@ -354,6 +356,7 @@ export const makeContextNoop = (cwd?: string) =>
  */
 export const AgentTools = Toolkit.make(
   Tool.make("changeDirectory", {
+    failure: Schema.String,
     description:
       "Change the executor's working directory to an existing directory and return its absolute path. The change persists across your scripts.",
     parameters: Schema.String.annotate({ identifier: "directory" }),
@@ -361,6 +364,7 @@ export const AgentTools = Toolkit.make(
     dependencies: [DirectoryChanger],
   }),
   Tool.make("readFile", {
+    failure: Schema.String,
     description:
       "Read a file and optionally filter the lines to return. Returns null if the file doesn't exist. For png/jpeg/gif/webp files the image itself is attached to your next turn.",
     parameters: Schema.Struct({
@@ -376,6 +380,7 @@ export const AgentTools = Toolkit.make(
     dependencies: [CurrentDirectory, ImageAttacher],
   }),
   Tool.make("run", {
+    failure: Schema.String,
     description:
       "Run a shell command and return its output. If it takes too long it will become a background task. Use 'bash' for more control.",
     parameters: Schema.String.annotate({ identifier: "command" }),
@@ -383,6 +388,7 @@ export const AgentTools = Toolkit.make(
     dependencies: [CurrentDirectory],
   }),
   Tool.make("rg", {
+    failure: Schema.String,
     description: "Search for a pattern in files using ripgrep",
     parameters: Schema.Struct({
       pattern: Schema.String,
@@ -415,6 +421,7 @@ export const AgentTools = Toolkit.make(
     dependencies: [AgentTaskExecutor],
   }),
   Tool.make("gh", {
+    failure: Schema.String,
     description:
       "Use the GitHub CLI to run a command - use this instead of the bash tool.",
     parameters: Schema.Array(Schema.String).annotate({
@@ -425,6 +432,7 @@ export const AgentTools = Toolkit.make(
   }),
   makeBashTool(defaultBashTimeout),
   Tool.make("applyPatch", {
+    failure: Schema.String,
     description:
       "Add, update or remove multiple files with a git diff / unified diff / wrapped patch.",
     parameters: Schema.String.annotate({
@@ -434,6 +442,7 @@ export const AgentTools = Toolkit.make(
     dependencies: [CurrentDirectory],
   }),
   Tool.make("writeFile", {
+    failure: Schema.String,
     description:
       "Write content to a file, creating parent directories if needed.",
     parameters: Schema.Struct({
@@ -446,6 +455,7 @@ export const AgentTools = Toolkit.make(
     dependencies: [CurrentDirectory],
   }),
   Tool.make("removeFile", {
+    failure: Schema.String,
     description: "Remove a file.",
     parameters: Schema.String.annotate({
       identifier: "path",
@@ -453,6 +463,7 @@ export const AgentTools = Toolkit.make(
     dependencies: [CurrentDirectory],
   }),
   Tool.make("renameFile", {
+    failure: Schema.String,
     description:
       "Rename or move a file, creating parent directories if needed.",
     parameters: Schema.Struct({
@@ -462,6 +473,7 @@ export const AgentTools = Toolkit.make(
     dependencies: [CurrentDirectory],
   }),
   Tool.make("ls", {
+    failure: Schema.String,
     description: "List the contents of a directory",
     parameters: Schema.String.annotate({
       identifier: "directory",
@@ -470,11 +482,13 @@ export const AgentTools = Toolkit.make(
     dependencies: [CurrentDirectory],
   }),
   Tool.make("webSearch", {
+    failure: Schema.String,
     description: "Search the web for recent information.",
     parameters: ExaSearch.ExaSearchOptions,
     success: Schema.String,
   }),
   Tool.make("fetchMarkdown", {
+    failure: Schema.String,
     description: "Fetch a web page and convert it to markdown.",
     parameters: Schema.String.annotate({
       identifier: "url",
@@ -482,6 +496,7 @@ export const AgentTools = Toolkit.make(
     success: Schema.String,
   }),
   Tool.make("sleep", {
+    failure: Schema.String,
     description: "Sleep for a specified number of milliseconds",
     parameters: Schema.Finite.annotate({
       identifier: "ms",
@@ -520,6 +535,7 @@ export const AgentTools = Toolkit.make(
     dependencies: [AgentTaskExecutor],
   }),
   Tool.make("listTasks", {
+    failure: Schema.String,
     description: "List the tasks you have started, with their status.",
     parameters: Schema.Void,
     success: Schema.Array(Task),
@@ -754,7 +770,10 @@ export const AgentToolHandlersNoDeps = AgentTools.toLayer(
       return options.background === true ? task : backgroundRunningOutput(task)
     }, Effect.orDie)
 
-    return AgentTools.of({
+    const guard = Option.getOrUndefined(
+      yield* Effect.serviceOption(ToolGuardrail),
+    )
+    const handlers = AgentTools.of({
       changeDirectory: Effect.fn("AgentTools.changeDirectory")(
         function* (directory) {
           yield* Effect.logInfo(`Calling "changeDirectory"`).pipe(
@@ -876,7 +895,7 @@ export const AgentToolHandlersNoDeps = AgentTools.toLayer(
             args.push("-uu")
           }
         }
-        args.push(options.pattern)
+        args.push("--", options.pattern)
         const run = Effect.fnUntraced(function* (args: Array<string>) {
           let stream = spawner.streamLines(
             ChildProcess.make(rgPath, args, {
@@ -899,7 +918,9 @@ export const AgentToolHandlersNoDeps = AgentTools.toLayer(
         ) {
           return output
         }
-        return yield* run(args.slice(0, -1).concat("-uu", options.pattern))
+        return yield* run(
+          args.slice(0, -2).concat("-uu", "--", options.pattern),
+        )
       }),
       bash,
       run: Effect.fn("AgentTools.run")(function* (command) {
@@ -1216,6 +1237,33 @@ export const AgentToolHandlersNoDeps = AgentTools.toLayer(
         const deferred = yield* TaskCompleter
         yield* deferred(message)
       }),
+    })
+    const builtin = <Args extends Array<unknown>, A, E, R>(
+      tool: keyof typeof AgentTools.tools,
+      handler: (...args: Args) => Effect.Effect<A, E, R>,
+    ) => protect(guard, { tool, origin: "builtin" }, handler)
+    return AgentTools.of({
+      bash: builtin("bash", handlers.bash),
+      changeDirectory: builtin("changeDirectory", handlers.changeDirectory),
+      readFile: builtin("readFile", handlers.readFile),
+      run: builtin("run", handlers.run),
+      rg: builtin("rg", handlers.rg),
+      subagent: builtin("subagent", handlers.subagent),
+      gh: builtin("gh", handlers.gh),
+      applyPatch: builtin("applyPatch", handlers.applyPatch),
+      writeFile: builtin("writeFile", handlers.writeFile),
+      removeFile: builtin("removeFile", handlers.removeFile),
+      renameFile: builtin("renameFile", handlers.renameFile),
+      ls: builtin("ls", handlers.ls),
+      webSearch: builtin("webSearch", handlers.webSearch),
+      fetchMarkdown: builtin("fetchMarkdown", handlers.fetchMarkdown),
+      sleep: builtin("sleep", handlers.sleep),
+      taskOutput: builtin("taskOutput", handlers.taskOutput),
+      waitTasks: builtin("waitTasks", handlers.waitTasks),
+      stopTask: builtin("stopTask", handlers.stopTask),
+      listTasks: builtin("listTasks", handlers.listTasks),
+      messageAgent: builtin("messageAgent", handlers.messageAgent),
+      taskComplete: builtin("taskComplete", handlers.taskComplete),
     })
   }),
 )

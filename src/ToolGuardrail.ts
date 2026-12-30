@@ -4,6 +4,7 @@ import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Ref from "effect/Ref"
 import * as SynchronizedRef from "effect/SynchronizedRef"
 import { initialTransition, transition } from "xstate"
@@ -257,4 +258,36 @@ export class ToolGuardrail extends Context.Service<ToolGuardrail, Service>()(
 ) {
   static readonly layer = (options: Options) =>
     Layer.effect(ToolGuardrail, make(options))
+}
+
+// A built-in or MCP function can be called directly or passed to a worker.
+// Only a host-held function identity under the same registration can reuse
+// its boundary. An argument or a look-alike name cannot opt a handler out.
+const protectedHandlers = new WeakMap<object, Registration>()
+
+export function protect<Args extends Array<unknown>, A, E, R>(
+  bound: Service | undefined,
+  registration: Registration,
+  handler: (...args: Args) => Effect.Effect<A, E, R>,
+): (...args: Args) => Effect.Effect<A, E | string, R> {
+  const existing = protectedHandlers.get(handler)
+  if (
+    existing?.origin === registration.origin &&
+    existing.tool === registration.tool
+  ) {
+    return handler
+  }
+  const wrapped = (...args: Args) =>
+    Effect.flatMap(Effect.serviceOption(ToolGuardrail), (active) => {
+      const guard =
+        bound?.mode === "strict"
+          ? bound
+          : (Option.getOrUndefined(active) ?? bound)
+      const invoke = () => handler(...args)
+      return guard
+        ? guard.run(registration, args[0], invoke)
+        : Effect.suspend(invoke)
+    })
+  protectedHandlers.set(wrapped, registration)
+  return wrapped
 }

@@ -7,6 +7,7 @@
  *
  * @since 1.0.0
  */
+import { protect, ToolGuardrail } from "./ToolGuardrail.ts"
 import * as NodePath from "node:path"
 import type { Readable } from "node:stream"
 import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js"
@@ -522,6 +523,9 @@ const make = Effect.fnUntraced(function* (entries: ReadonlyArray<Entry>) {
     (server): server is ConnectedServer => server._tag === "Connected",
   )
   const searchTools = makeSearchTools(connected)
+  const guard = Option.getOrUndefined(
+    yield* Effect.serviceOption(ToolGuardrail),
+  )
 
   return McpServers.of({
     status: Effect.sync(() =>
@@ -541,15 +545,19 @@ const make = Effect.fnUntraced(function* (entries: ReadonlyArray<Entry>) {
       const nextImage = () => ++images
       for (const server of connected) {
         for (const tool of server.tools) {
-          handlers[`${server.id}.${tool.id}`] = callTool(
-            server,
-            tool,
-            onImage,
-            nextImage,
+          const name = `${server.id}.${tool.id}`
+          handlers[name] = protect(
+            guard,
+            { tool: name, origin: "mcp" },
+            callTool(server, tool, onImage, nextImage),
           )
         }
       }
-      handlers["searchTools"] = searchTools
+      handlers["searchTools"] = protect(
+        guard,
+        { tool: "searchTools", origin: "mcp" },
+        searchTools,
+      )
       return handlers
     },
   })

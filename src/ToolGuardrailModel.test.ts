@@ -25,6 +25,7 @@ describe("generated tool policy", () => {
       "subagent",
       "messageAgent",
       "removeFile",
+      "fetch",
     ]) {
       assert.strictEqual(risk(name, "builtin"), "high")
     }

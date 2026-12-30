@@ -21,6 +21,8 @@ import * as NodeFs from "node:fs"
 import * as NodeOs from "node:os"
 import * as NodePath from "node:path"
 import * as AgentExecutor from "./AgentExecutor.ts"
+import { ToolGuardrail } from "./ToolGuardrail.ts"
+import { AuditSink, PolicyStore } from "./stateclause/Policy.ts"
 import { agentTasksUnavailable, type Task } from "./AgentTools.ts"
 
 // The task a stub `subagent` resolves with once its agent has finished.
@@ -199,6 +201,40 @@ describe("RPC subagent executor", () => {
 })
 
 describe("RPC executeUnsafe", () => {
+  it.live(
+    "enforces the server guard even when the remote caller has no policy",
+    () =>
+      withRpc(
+        (executor) =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem
+            const { environment } = yield* executor.capabilities
+            const result = yield* Effect.exit(
+              executor.executeUnsafe({
+                tool: "writeFile",
+                params: { path: "policy-denied.txt", content: "not written" },
+              }),
+            )
+            assert.isTrue(yield* fs.exists(environment.cwd))
+            assert.isFalse(
+              yield* fs.exists(
+                NodePath.join(environment.cwd, "policy-denied.txt"),
+              ),
+            )
+            assert.include(String(result), "blocked by policy")
+          }),
+        (directory) =>
+          AgentExecutor.layerRpcServer({ directory }).pipe(
+            Layer.provide(
+              ToolGuardrail.layer({ mode: "strict" }).pipe(
+                Layer.provide([PolicyStore.defaults, AuditSink.silent]),
+              ),
+            ),
+          ),
+      ),
+    60_000,
+  )
+
   it.live("writes Uint8Array writeFile content as raw bytes", () =>
     withRpc((executor) =>
       Effect.gen(function* () {

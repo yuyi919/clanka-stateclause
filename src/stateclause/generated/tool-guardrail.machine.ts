@@ -212,7 +212,7 @@ if ((((($field(event, "tool") as unknown) === "bash") || (($field(event, "tool")
 return { ...$base, value: $result, matchedArms: [{ armIndex: 1, ruleId: "classify#1", wildcard: false, bindings: {  }, result: $result }] } }
 if (((($field(event, "tool") as unknown) === "subagent") || (($field(event, "tool") as unknown) === "messageAgent"))) { const $result: "low" | "medium" | "high" = "high"
 return { ...$base, value: $result, matchedArms: [{ armIndex: 2, ruleId: "classify#2", wildcard: false, bindings: {  }, result: $result }] } }
-if ((($field(event, "tool") as unknown) === "removeFile")) { const $result: "low" | "medium" | "high" = "high"
+if (((($field(event, "tool") as unknown) === "removeFile") || (($field(event, "tool") as unknown) === "fetch"))) { const $result: "low" | "medium" | "high" = "high"
 return { ...$base, value: $result, matchedArms: [{ armIndex: 3, ruleId: "classify#3", wildcard: false, bindings: {  }, result: $result }] } }
 if ((((($field(event, "tool") as unknown) === "readFile") || (($field(event, "tool") as unknown) === "ls")) || (($field(event, "tool") as unknown) === "rg"))) { const $result: "low" | "medium" | "high" = "low"
 return { ...$base, value: $result, matchedArms: [{ armIndex: 4, ruleId: "classify#4", wildcard: false, bindings: {  }, result: $result }] } }
