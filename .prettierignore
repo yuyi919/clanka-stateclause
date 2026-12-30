@@ -6,3 +6,7 @@ pnpm-lock.yaml
 node_modules
 dist
 build
+vendor/
+backlog/
+skills-lock.json
+src/stateclause/generated/

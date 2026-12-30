@@ -1,0 +1,125 @@
+{
+  "skills": {
+    "backlog-workflow": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "57b5b840f144cc25913b904470354fdf1253aa3428283e0a5401623d26287e61",
+      "installMode": "copy",
+      "skillPath": "skills/backlog-workflow/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "change-impact": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "fb6e5790247f2fc98c80f4b1ed37ae847d1f6c1073f7f2644e8250a5249f63a1",
+      "installMode": "copy",
+      "skillPath": "skills/change-impact/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "code-quality-review": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "ccedf3a13166eb70898ebc189868e2124fc4aa7b7a865ba6d56fb4f046388d5f",
+      "installMode": "copy",
+      "skillPath": "skills/code-quality-review/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "codebase-exploration": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "c5d6ba5fa0cde017907b1c822a930b58bb1e9dbc8b13fc63c3b1372da55cf8fb",
+      "installMode": "copy",
+      "skillPath": "skills/codebase-exploration/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "domain-modeling": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "7542cabe5ae13b139434a6e962f527db99235f6561955322fcdcfdb82e960b90",
+      "installMode": "copy",
+      "skillPath": "skills/domain-modeling/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "effect-ts": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "b9f701e07febd6da7176095964a80dda062bc23641dd1d1823cb22e1876bd7d1",
+      "installMode": "copy",
+      "skillPath": "skills/effect-ts/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "effect-v3-to-v4": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "5dfe19fd54a7cd0f6ef08cd32395b32fa77ebdfcd4caaf3fa474ef2823366e9a",
+      "installMode": "copy",
+      "skillPath": "skills/effect-v3-to-v4/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "project-skills-update": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "774ba0c359b997a6b5cd46664664b3b61ff61c768acc1905e25fa8412c5a6d5b",
+      "installMode": "copy",
+      "skillPath": "skills/project-skills-update/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "regression-testing": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "3097360c66ec01958c0f9b59c2091fa3c0b6c6d820a05c61833ad69b5d42dd47",
+      "installMode": "copy",
+      "skillPath": "skills/regression-testing/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "repo-guardrails": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "e11b4b7dbff4c73fff015f8aae4133618a8ddbeac587ee5ff5bfc35d5dc256d3",
+      "installMode": "copy",
+      "skillPath": "skills/repo-guardrails/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "review-delta": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "9e5028a460bf02bd7233d7c65073d16506e9e52a01cfc12d037a31a16303611d",
+      "installMode": "copy",
+      "skillPath": "skills/review-delta/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "scoped-read": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "92ba23c3a17ec1cd1d5153009f1f2d4da8af0c09d6f52c126555901092949b9e",
+      "installMode": "copy",
+      "skillPath": "skills/scoped-read/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "typescript-design": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "ff063f5938b49fe049f8176d0ae1416dd6d233637ab49b845e85e450d860dcd4",
+      "installMode": "copy",
+      "skillPath": "skills/typescript-design/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "user-validation": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "3e8ebef45bcf068b4aee258c5e1cdb5ba4deef4c3043b1f445dc7be69db84b11",
+      "installMode": "copy",
+      "skillPath": "skills/user-validation/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    },
+    "verify-digest": {
+      "commit": "82c1ac300ed5e037bb8b0f4b8efc815d55c8b089",
+      "computedHash": "81e607223a2d0e96aceebe4d286177f4ba8128b55fad3b917b6df7fb91d10add",
+      "installMode": "copy",
+      "skillPath": "skills/verify-digest/SKILL.md",
+      "source": "yuyi919/workflow-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

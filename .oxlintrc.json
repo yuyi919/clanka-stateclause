@@ -1,6 +1,9 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "ignorePatterns": [
+    ".agents",
+    "vendor",
+    "src/stateclause/generated",
     ".repos",
     ".lalph",
     "dist",

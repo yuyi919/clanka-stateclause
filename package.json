@@ -2,9 +2,6 @@
   "name": "clanka",
   "type": "module",
   "version": "0.30.0",
-  "publishConfig": {
-    "access": "public"
-  },
   "bin": {
     "clanka": "dist/bin/cli.mjs"
   },
@@ -17,8 +14,7 @@
     "prepare": "husky && effect-tsgo patch",
     "check": "oxlint -c .oxlintrc.json --fix && pnpm tsc -b tsconfig.json",
     "test": "vitest run",
-    "build": "tsc -b tsconfig.json && tsdown",
-    "prepublishOnly": "pnpm build"
+    "build": "tsc -b tsconfig.json && tsdown"
   },
   "files": [
     "dist",
@@ -26,10 +22,10 @@
   ],
   "license": "MIT",
   "author": "Tim Smart <hello@timsmart.co>",
-  "homepage": "https://github.com/Effectful-Tech/clanka",
+  "homepage": "https://github.com/yuyi919/clanka-stateclause",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Effectful-Tech/clanka.git"
+    "url": "https://github.com/yuyi919/clanka-stateclause.git"
   },
   "packageManager": "pnpm@10.28.0+sha512.05df71d1421f21399e053fde567cea34d446fa02c76571441bfc1c7956e98e363088982d940465fd34480d4d90a0668bc12362f8aa88000a64e83d0b0e47be48",
   "dependencies": {
@@ -81,5 +77,6 @@
       "esbuild",
       "msgpackr-extract"
     ]
-  }
+  },
+  "private": true
 }
