@@ -1,0 +1,134 @@
+import { assert, describe, it } from "@effect/vitest"
+import * as Effect from "effect/Effect"
+import { defaultSnapshot, type PolicyRequest, PolicyStore } from "./Policy.ts"
+import { maxSourceLength, StateClauseRuntime } from "./StateClauseRuntime.ts"
+
+const { source } = defaultSnapshot
+const request: PolicyRequest = {
+  type: "REQUEST",
+  tool: "ls",
+  origin: "builtin",
+  risk: "low",
+}
+
+describe("StateClauseRuntime", () => {
+  it.effect(
+    "agrees with the AOT rules on verdict, evidence and the trip boundary",
+    () =>
+      Effect.gen(function* () {
+        const runtime = yield* StateClauseRuntime
+        const compiled = yield* runtime.compile(source)
+        for (const [risk, verdict] of [
+          ["low", "allow"],
+          ["medium", "approval"],
+          ["high", "deny"],
+        ] as const) {
+          const event = { ...request, risk }
+          const actual = yield* compiled.route(event)
+          assert.deepStrictEqual(
+            actual,
+            yield* defaultSnapshot.policy.route(event),
+          )
+          assert.strictEqual(actual.verdict, verdict)
+          assert.isNotEmpty(actual.ruleIds)
+          const report = yield* runtime.evaluate(
+            source,
+            { context: {}, event },
+            "route",
+          )
+          assert.strictEqual(report.results.route?.value, verdict)
+        }
+        for (const count of [1, 2, 3, 4]) {
+          assert.strictEqual(yield* compiled.trip(count), count >= 3)
+          assert.strictEqual(
+            yield* defaultSnapshot.policy.trip(count),
+            count >= 3,
+          )
+        }
+      }).pipe(Effect.provide(StateClauseRuntime.layer)),
+    60_000,
+  )
+
+  it.effect(
+    "distinguishes valid fragments from installable policy signatures",
+    () =>
+      Effect.gen(function* () {
+        const runtime = yield* StateClauseRuntime
+        assert.isFalse((yield* runtime.validate("machine {")).ok)
+        for (const fragment of [
+          "// no machines",
+          source.replace("origin: string", "origin: number"),
+          source.replaceAll("route", "reroute"),
+          source.replaceAll("trip", "otherTrip"),
+          source.replaceAll("RESET", "RETRY"),
+          source + "\nmachine Extra { initial Ready state Ready {} }",
+        ]) {
+          assert.isTrue((yield* runtime.validate(fragment)).ok)
+          assert.strictEqual(
+            (yield* Effect.flip(runtime.compile(fragment))).kind,
+            "contract",
+          )
+        }
+        assert.strictEqual(
+          (yield* Effect.flip(runtime.compile("machine {"))).kind,
+          "invalid",
+        )
+        assert.strictEqual(
+          (yield* Effect.flip(
+            runtime.validate(" ".repeat(maxSourceLength + 1)),
+          )).kind,
+          "invalid",
+        )
+      }).pipe(Effect.provide(StateClauseRuntime.layer)),
+    60_000,
+  )
+
+  it.effect(
+    "keeps the built-in store immutable and bounds offline scenarios",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* PolicyStore
+        const runtime = yield* StateClauseRuntime
+        const before = yield* store.current
+        const refused = yield* Effect.flip(
+          store.replace({
+            source,
+            expectedVersion: before.version,
+          }),
+        )
+        assert.strictEqual(refused.kind, "io")
+        assert.strictEqual(yield* store.current, before)
+        const long = yield* Effect.flip(
+          runtime.test({
+            source,
+            steps: Array.from({ length: 257 }, () => ({
+              event: { type: "RESET" },
+            })),
+          }),
+        )
+        assert.strictEqual(long.kind, "invalid")
+      }).pipe(Effect.provide([PolicyStore.defaults, StateClauseRuntime.layer])),
+  )
+
+  it.live(
+    "replays offline with the packed MCP and reports a mismatched expectation",
+    () =>
+      Effect.gen(function* () {
+        const runtime = yield* StateClauseRuntime
+        const event = { type: "FAILURE", consecutive: 3 }
+        const initial = { state: "Ready", calls: [] }
+        const cooling = { state: "Cooling", calls: [] }
+        const replay = yield* runtime.simulate({ source, steps: [{ event }] })
+        assert.deepStrictEqual(replay.trace, [initial, cooling])
+        const failed = yield* runtime.test({
+          source,
+          initial,
+          steps: [{ event, expected: initial }],
+        })
+        assert.isFalse(failed.ok)
+        assert.strictEqual(failed.error?.code, "assertion-failed")
+        assert.strictEqual(failed.error?.step, 1)
+      }).pipe(Effect.provide(StateClauseRuntime.layer)),
+    90_000,
+  )
+})
