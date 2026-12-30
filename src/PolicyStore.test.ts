@@ -155,4 +155,110 @@ describe("dynamic PolicyStore", () => {
       }).pipe(Effect.scoped, provide),
     60_000,
   )
+  it.effect(
+    "rejects stale and changed-invalid writes without touching either file",
+    () =>
+      Effect.gen(function* () {
+        const { fs, store, user, project } = yield* setup
+        yield* fs.writeFileString(user, strict)
+        const known = yield* store.current
+        yield* fs.writeFileString(project, "incomplete")
+        const attempt = store.replace({
+          source,
+          expectedVersion: known.version,
+        })
+        assert.strictEqual((yield* Effect.flip(attempt)).kind, "conflict")
+        assert.strictEqual(yield* fs.readFileString(project), "incomplete")
+        yield* fs.writeFileString(project, source)
+        assert.strictEqual((yield* Effect.flip(attempt)).kind, "conflict")
+        const projectVersion = (yield* store.current).version
+        yield* fs.writeFileString(project, source.replaceAll("trip", "retry"))
+        assert.strictEqual((yield* store.current).version, projectVersion)
+        const changed = yield* Effect.flip(
+          store.replace({ source: strict, expectedVersion: projectVersion }),
+        )
+        assert.strictEqual(changed.kind, "conflict")
+        assert.strictEqual(
+          yield* fs.readFileString(project),
+          source.replaceAll("trip", "retry"),
+        )
+        assert.strictEqual(yield* fs.readFileString(user), strict)
+        assert.deepStrictEqual(yield* fs.readDirectory(dirname(project)), [
+          "policy.sc",
+        ])
+      }).pipe(Effect.scoped, provide),
+    60_000,
+  )
+
+  it.effect(
+    "allows one writer per snapshot across independent layers and refuses reused versions",
+    () =>
+      Effect.gen(function* () {
+        const { fs, store, open, project } = yield* setup
+        const peer = yield* open
+        const initial = yield* store.current
+        const expectedVersion = initial.version
+        const results = yield* Effect.all(
+          [
+            Effect.result(store.replace({ source, expectedVersion })),
+            Effect.result(peer.replace({ source: strict, expectedVersion })),
+          ],
+          { concurrency: "unbounded" },
+        )
+        const winners = results.filter((result) => result._tag === "Success")
+        assert.lengthOf(winners, 1)
+        for (const result of results) {
+          if (result._tag === "Failure")
+            assert.strictEqual(result.failure.kind, "conflict")
+        }
+        const [success] = winners
+        assert.isDefined(success)
+        const winner = success.success
+        assert.strictEqual(yield* fs.readFileString(project), winner.source)
+        assert.strictEqual((yield* store.current).version, winner.version)
+        assert.strictEqual((yield* peer.current).version, winner.version)
+        const update = {
+          source: winner.source,
+          expectedVersion: winner.version,
+        }
+        const next = yield* peer.replace(update)
+        assert.notStrictEqual(next.version, winner.version)
+        assert.strictEqual(
+          (yield* Effect.flip(store.replace(update))).kind,
+          "conflict",
+        )
+        assert.deepStrictEqual(yield* fs.readDirectory(dirname(project)), [
+          "policy.sc",
+        ])
+      }).pipe(Effect.scoped, provide),
+    60_000,
+  )
+
+  it.effect(
+    "keeps other writers' locks intact and refuses symlink files and directories",
+    () =>
+      Effect.gen(function* () {
+        const { fs, store, project, user } = yield* setup
+        yield* fs.writeFileString(user, source)
+        const expectedVersion = (yield* store.current).version
+        const attempt = store.replace({ source: strict, expectedVersion })
+        const lock = project + ".lock"
+        yield* fs.makeDirectory(lock)
+        assert.strictEqual((yield* Effect.flip(attempt)).kind, "conflict")
+        assert.isTrue(yield* fs.exists(lock))
+        yield* fs.remove(lock, { recursive: true })
+        yield* fs.symlink(user, project)
+        assert.include((yield* store.current).issues.join(" "), "unsafe")
+        assert.strictEqual((yield* Effect.flip(attempt)).kind, "conflict")
+        yield* fs.remove(dirname(project), { recursive: true })
+        yield* fs.symlink(dirname(user), dirname(project))
+        assert.include((yield* store.current).issues.join(" "), "unsafe")
+        assert.strictEqual((yield* Effect.flip(attempt)).kind, "conflict")
+        assert.strictEqual(yield* fs.readFileString(user), source)
+        assert.deepStrictEqual(yield* fs.readDirectory(dirname(user)), [
+          "policy.sc",
+        ])
+      }).pipe(Effect.scoped, provide),
+    60_000,
+  )
 })

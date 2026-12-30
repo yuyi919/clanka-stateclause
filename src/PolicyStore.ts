@@ -189,8 +189,9 @@ async function write(
         throw conflict()
       await fs.rename(temporary, location.file)
       return versionOf(location.origin, info, source)
-    } finally {
+    } catch (error) {
       await fs.rm(temporary, { force: true })
+      throw error
     }
   }
   // A user edit and a project override can race from the same snapshot.
@@ -276,6 +277,12 @@ export const layer = (
         expectedVersion,
         target = "project",
       }: PolicyUpdate) {
+        if (target !== "user" && target !== "project") {
+          return yield* failure(
+            "unsafe",
+            "Expected a project or user policy target",
+          )
+        }
         if (!source.isWellFormed())
           return yield* failure("invalid", "Expected valid Unicode")
         const policy = Object.freeze(yield* runtime.compile(source))
@@ -287,12 +294,16 @@ export const layer = (
         ) {
           return yield* conflict()
         }
-        const version = yield* io(() =>
+        return yield* io(() =>
           write(project, user, { source, expectedVersion, target }),
-        ).pipe(Effect.uninterruptible)
-        const candidate = { origin: target, source, version, policy }
-        verified.set(target, candidate)
-        return select(candidate, [])
+        ).pipe(
+          Effect.map((version) => {
+            const candidate = { origin: target, source, version, policy }
+            verified.set(target, candidate)
+            return select(candidate, [])
+          }),
+          Effect.uninterruptible,
+        )
       }, mutex.withPermit)
       return PolicyStore.of({ current: mutex.withPermit(refresh), replace })
     }),
