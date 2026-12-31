@@ -4,7 +4,9 @@ import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
+import nodeFs, { rename } from "node:fs/promises"
 import { dirname, join } from "node:path"
+import { vi } from "vitest"
 import * as DynamicPolicy from "./PolicyStore.ts"
 import { defaultSnapshot, PolicyStore } from "./stateclause/Policy.ts"
 import {
@@ -15,19 +17,27 @@ import {
 const { source } = defaultSnapshot
 const strict = source.replace(">= 3", ">= 1")
 
+vi.mock(import("node:fs/promises"), async (load) => {
+  const fs = await load()
+  return { ...fs, rename: vi.fn(fs.rename) }
+})
+
+const openStore = (directory: string, home: string) =>
+  Layer.build(DynamicPolicy.layer({ directory, home })).pipe(
+    Effect.map((context) => Context.get(context, PolicyStore)),
+  )
+
 const setup = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const directory = yield* fs.makeTempDirectoryScoped()
   const home = yield* fs.makeTempDirectoryScoped()
-  const open = Layer.build(DynamicPolicy.layer({ directory, home })).pipe(
-    Effect.map((context) => Context.get(context, PolicyStore)),
-  )
+  const open = openStore(directory, home)
   const store = yield* open
   const project = join(directory, ".clanka", "policy.sc")
   const user = join(home, ".config", "clanka", "policy.sc")
   yield* fs.makeDirectory(join(directory, ".clanka"))
   yield* fs.makeDirectory(join(home, ".config", "clanka"), { recursive: true })
-  return { fs, store, project, user, open }
+  return { fs, store, project, user, home, open }
 })
 
 const provide = Effect.provide([NodeServices.layer, StateClauseRuntime.layer])
@@ -233,6 +243,46 @@ describe("dynamic PolicyStore", () => {
       }).pipe(Effect.scoped, provide),
     60_000,
   )
+
+  for (const origin of ["builtin", "user"]) {
+    it.effect(
+      `excludes another project's user write until the ${origin} override is published`,
+      () =>
+        Effect.gen(function* () {
+          const { fs, store, home, project, user } = yield* setup
+          const peer = yield* openStore(
+            yield* fs.makeTempDirectoryScoped(),
+            home,
+          )
+          if (origin === "user") yield* fs.writeFileString(user, source)
+          const initial = yield* store.current
+          assert.strictEqual(initial.origin, origin)
+          const expectedVersion = initial.version
+          const competing = peer.replace({
+            source: strict,
+            expectedVersion,
+            target: "user",
+          })
+          let outcome: string | undefined
+          // Run the competing store after the final version check, before the real rename.
+          vi.mocked(rename).mockImplementationOnce(async (from, to) => {
+            const result = await Effect.runPromise(Effect.result(competing))
+            outcome =
+              result._tag === "Failure"
+                ? result.failure.kind
+                : result.success.origin
+            await nodeFs.rename(from, to)
+          })
+          const saved = yield* store.replace({ source, expectedVersion })
+          assert.strictEqual(outcome, "conflict")
+          assert.strictEqual(saved.origin, "project")
+          assert.strictEqual(yield* fs.readFileString(project), source)
+          assert.strictEqual((yield* peer.current).version, expectedVersion)
+          assert.strictEqual((yield* competing).origin, "user")
+        }).pipe(Effect.scoped, provide),
+      60_000,
+    )
+  }
 
   it.effect(
     "keeps other writers' locks intact and refuses symlink files and directories",

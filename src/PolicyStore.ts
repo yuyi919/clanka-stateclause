@@ -116,7 +116,11 @@ async function checkDirectory(directory: string, create: boolean) {
 
 async function checkDirectories({ file, origin }: Location, create: boolean) {
   const directory = dirname(file)
-  if (origin === "user") await checkDirectory(dirname(directory), create)
+  if (origin === "user") {
+    const config = dirname(directory)
+    await checkDirectory(dirname(config), create)
+    await checkDirectory(config, create)
+  }
   await checkDirectory(directory, create)
 }
 
@@ -163,6 +167,7 @@ async function locked<A>(location: Location, run: () => Promise<A>) {
 async function write(
   project: Location,
   user: Location,
+  origin: PolicySnapshot["origin"],
   { source, expectedVersion, target = "project" }: PolicyUpdate,
 ) {
   const location = target === "user" ? user : project
@@ -194,10 +199,10 @@ async function write(
       throw error
     }
   }
-  // A user edit and a project override can race from the same snapshot.
-  // Lock project first, then the shared user file for explicit user writes.
+  // Other projects share the user file. Protect its contents or absence
+  // through rename whenever the current version depends on it.
   return locked(project, () =>
-    target === "user" ? locked(user, commit) : commit(),
+    origin === "project" ? commit() : locked(user, commit),
   )
 }
 
@@ -295,7 +300,11 @@ export const layer = (
           return yield* conflict()
         }
         return yield* io(() =>
-          write(project, user, { source, expectedVersion, target }),
+          write(project, user, before.origin, {
+            source,
+            expectedVersion,
+            target,
+          }),
         ).pipe(
           Effect.map((version) => {
             const candidate = { origin: target, source, version, policy }

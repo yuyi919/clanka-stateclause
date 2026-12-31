@@ -113,8 +113,11 @@ present. Any discovery issue blocks replacement. Repair the invalid file
 first. For `PolicyError` with `kind: "conflict"`, inspect the current snapshot
 and review the edited source again before retrying.
 
-Store writers use a `policy.sc.lock` directory in the project, then in the user
-directory for user writes. Each writer stages a private file in the destination
+Store writers take the project's `policy.sc.lock` directory first. Writes based
+on a user or builtin snapshot also hold the shared user lock through rename,
+including when creating a project override. This may create the home and user
+configuration directories. Updating an existing project policy requires only
+the project lock. Each writer stages a private file in the destination
 directory, syncs it and rechecks the on-disk version before atomic rename.
 Concurrent store instances follow the same lock protocol. External editors
 that ignore it can still race the final rename. Use trusted project and home
