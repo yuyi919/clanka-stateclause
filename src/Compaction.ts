@@ -765,6 +765,40 @@ export const rewrite = (options: {
     ...options.kept,
   ])
 
+/**
+ * Apply a compaction of `snapshot` to `current`: the system message of
+ * `current`, the compacted messages, then whatever was appended since the
+ * snapshot. `None` when `current` does not start with the snapshot.
+ *
+ * @since 1.0.0
+ * @category Rewrite
+ */
+export const rebase = ({
+  snapshot,
+  current,
+  compacted,
+}: {
+  readonly snapshot: Prompt.Prompt
+  readonly current: Prompt.Prompt
+  readonly compacted: Prompt.Prompt
+}): Option.Option<Prompt.Prompt> => {
+  const before = snapshot.content.filter((message) => message.role !== "system")
+  const now = current.content.filter((message) => message.role !== "system")
+  if (
+    now.length < before.length ||
+    before.some((message, i) => message !== now[i])
+  ) {
+    return Option.none()
+  }
+  return Option.some(
+    Prompt.fromMessages([
+      ...current.content.filter((message) => message.role === "system"),
+      ...compacted.content.filter((message) => message.role !== "system"),
+      ...now.slice(before.length),
+    ]),
+  )
+}
+
 // =============================================================================
 // Compaction
 // =============================================================================

@@ -736,6 +736,43 @@ describe("Compaction.wrapSummary", () => {
   })
 })
 
+describe("Compaction.rebase", () => {
+  const prefix = [user("before"), assistantText("answer")] as const
+  const snapshot = Prompt.fromMessages([system, ...prefix])
+  const compacted = Compaction.rewrite({
+    system: Option.some(system),
+    summary: "short",
+    kept: [],
+  })
+
+  it("preserves appended messages and uses the current system prompt", () => {
+    const updated = Prompt.makeMessage("system", {
+      content: "New instructions",
+    })
+    const next = user("continue")
+    const current = Prompt.fromMessages([updated, ...prefix, next])
+    const result = Option.getOrThrow(
+      Compaction.rebase({ snapshot, current, compacted }),
+    )
+    assert.deepStrictEqual(result.content, [
+      updated,
+      ...compacted.content.slice(1),
+      next,
+    ])
+  })
+
+  it("discards a summary when its prefix was replaced or truncated", () => {
+    for (const current of [
+      Prompt.fromMessages([user("before"), prefix[1]]),
+      Prompt.fromMessages([prefix[0]]),
+    ]) {
+      assert.isTrue(
+        Option.isNone(Compaction.rebase({ snapshot, current, compacted })),
+      )
+    }
+  })
+})
+
 describe("Compaction.rewrite", () => {
   const kept = [
     assistantCall("c9", "ls()"),

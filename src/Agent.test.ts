@@ -2,10 +2,13 @@ import { assert, describe, it } from "@effect/vitest"
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as FileSystem from "effect/FileSystem"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Duration from "effect/Duration"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
+import * as TestClock from "effect/testing/TestClock"
 import * as Layer from "effect/Layer"
 import * as MutableRef from "effect/MutableRef"
 import * as Option from "effect/Option"
@@ -1442,6 +1445,113 @@ describe("Agent auto-compaction", () => {
       ).pipe(Effect.timeout("2 seconds")),
   )
 
+  it.effect(
+    "retries the same failed input on the fourth subsequent model call",
+    () =>
+      Effect.gen(function* () {
+        const rounds: Array<number> = []
+        let calls = 0
+        const { exit, outputs } = yield* runAgentCollect({
+          history: Prompt.fromMessages([user("old ".repeat(1024))]),
+          compaction: { thresholdTokens: 512, keepRecentTokens: 512 },
+          respond: (call) => {
+            if (call.isSummarizer) {
+              rounds.push(calls + 1)
+              return Stream.fail(providerError)
+            }
+            calls++
+            // Empty finishes start new rounds with the same summary input.
+            return calls < 5
+              ? Stream.fromIterable([finish(1024, "stop")])
+              : Stream.fromIterable(text("continued"))
+          },
+        })
+        assert.deepStrictEqual(exit, Exit.succeed("continued"))
+        assert.deepStrictEqual(rounds, [1, 5])
+        assert.strictEqual(outputsOfTag(outputs, "CompactionStarted").length, 2)
+        assert.strictEqual(outputsOfTag(outputs, "CompactionEnded").length, 2)
+      }),
+  )
+
+  it.effect("cancels run-scoped work before reporting a failed turn", () =>
+    Effect.gen(function* () {
+      let interrupted = false
+      const rejected = AiError.make({
+        module: "test",
+        method: "streamText",
+        reason: new AiError.InvalidRequestError({
+          description: "unsupported model",
+        }),
+      })
+      const { exit, outputs } = yield* runAgentCollect({
+        history: fatHistory,
+        compaction: { thresholdTokens: 10_000, keepRecentTokens: 9_000 },
+        respond: (call) =>
+          call.isSummarizer
+            ? Stream.fromEffect(Effect.never).pipe(
+                Stream.ensuring(
+                  Effect.sync(() => {
+                    interrupted = true
+                  }),
+                ),
+              )
+            : Stream.fail(rejected),
+      })
+      assert.strictEqual(
+        Option.getOrThrow(Exit.findErrorOption(exit)),
+        rejected,
+      )
+      assert.isTrue(interrupted)
+      assert.strictEqual(outputsOfTag(outputs, "CompactionStarted").length, 1)
+      const ended = outputsOfTag(outputs, "CompactionEnded")
+      assert.strictEqual(ended.length, 1)
+      assert.strictEqual(ended[0]!.tokensBefore, ended[0]!.tokensAfter)
+    }),
+  )
+
+  it.effect(
+    "limits 413 recovery to two idle deadlines including an in-flight summary",
+    () =>
+      Effect.gen(function* () {
+        const requested = yield* Deferred.make<void>()
+        const tooLarge = AiError.make({
+          module: "test",
+          method: "streamText",
+          reason: new AiError.InvalidRequestError({
+            http: {
+              response: { status: 413, headers: {} },
+            },
+          }),
+        })
+        const turn = yield* runAgentCollect({
+          history: fatHistory,
+          compaction: { thresholdTokens: 10_000, keepRecentTokens: 9_000 },
+          turnTimeout: Duration.seconds(1),
+          respond: (call, index) => {
+            if (index >= 3) return Stream.die("unexpected third summary")
+            if (call.isSummarizer) return Stream.fromEffect(Effect.never)
+            Deferred.doneUnsafe(requested, Exit.void)
+            return Stream.fail(tooLarge)
+          },
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(requested)
+        yield* TestClock.adjust("2 seconds")
+        const { calls, outputs, exit } = yield* Fiber.join(turn)
+        assert(Exit.isFailure(exit))
+        assert.isTrue(Cause.isTimeoutError(Cause.squash(exit.cause)))
+        assert.deepStrictEqual(
+          calls.map((call) => call.isSummarizer),
+          [true, false, true],
+        )
+        for (const tag of ["CompactionStarted", "CompactionEnded"] as const) {
+          assert.deepStrictEqual(
+            outputsOfTag(outputs, tag).map((part) => part.reason),
+            ["threshold", "overflow"],
+          )
+        }
+      }),
+  )
+
   it.live("waits for a running threshold summary when the call overflows", () =>
     Effect.gen(function* () {
       const callStarted = yield* Deferred.make<void>()
@@ -1494,6 +1604,155 @@ describe("Agent auto-compaction", () => {
   )
 })
 
+const runOverlappingSends = (
+  thresholdTokens: number,
+  respond: (
+    call: "main" | "summary",
+    index: number,
+    started: Deferred.Deferred<void>,
+    resume: Deferred.Deferred<void>,
+  ) => Stream.Stream<Response.StreamPartEncoded, AiError.AiError>,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>()
+      const resume = yield* Deferred.make<void>()
+      const calls: Array<string> = []
+      const progress: Array<[string, string]> = []
+      const model = yield* LanguageModel.make({
+        generateText: () => Effect.die("Unexpected non-streaming request"),
+        streamText: ({ tools }) => {
+          const call = tools.length ? "main" : "summary"
+          return respond(call, calls.push(call), started, resume)
+        },
+      })
+      const agent = yield* Agent.make.pipe(
+        Effect.provideService(AgentExecutor.AgentExecutor, makeExecutor()),
+      )
+      const services = Layer.mergeAll(
+        Layer.succeed(LanguageModel.LanguageModel, model),
+        Layer.succeed(Model.ProviderName, "test-provider"),
+        Layer.succeed(Model.ModelName, "test-model"),
+        Agent.ConversationMode.layer(true),
+        Compaction.CompactionConfig.layer({
+          thresholdTokens,
+          keepRecentTokens: 8,
+        }),
+      )
+      const send = (name: string) =>
+        agent.send({ prompt: [user(filler("past", 4000)), user(name)] }).pipe(
+          Effect.flatMap(
+            Stream.runForEach((part) =>
+              Effect.sync(() => {
+                if (
+                  part._tag === "CompactionStarted" ||
+                  part._tag === "CompactionEnded"
+                )
+                  progress.push([name, part._tag])
+              }),
+            ),
+          ),
+          Effect.catchTag("AgentFinished", (finished) =>
+            Effect.succeed(finished.summary),
+          ),
+          Effect.provide(services),
+          Effect.exit,
+        )
+      const first = yield* send("A").pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      const b = yield* send("B")
+      yield* Deferred.succeed(resume, undefined)
+      const a = yield* Fiber.join(first)
+      return { a, b, calls, progress }
+    }),
+  )
+
+describe("overlapping sends on one history", () => {
+  it.effect(
+    "keeps a forced rewrite's final retry local to the model call",
+    () =>
+      Effect.gen(function* () {
+        const { a, b, calls, progress } = yield* runOverlappingSends(
+          1_000_000,
+          (call, index, started, resume) => {
+            if (call === "summary") return Stream.fromIterable(text("summary"))
+            if (index === 1) return Stream.fail(contextLengthError)
+            if (index === 3)
+              return Stream.fromEffect(
+                Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(resume)),
+                ),
+              ).pipe(Stream.flatMap(() => Stream.fail(contextLengthError)))
+            return Stream.fromIterable(text("answered"))
+          },
+        )
+        assert.deepStrictEqual(b, Exit.succeed("answered"))
+        assert.deepStrictEqual(calls, ["main", "summary", "main", "main"])
+        assert.strictEqual(
+          Option.getOrThrow(Exit.findErrorOption(a)),
+          contextLengthError,
+        )
+        assert.deepStrictEqual(progress, [
+          ["A", "CompactionStarted"],
+          ["A", "CompactionEnded"],
+        ])
+      }),
+  )
+
+  it.effect(
+    "leaves a concurrent run's threshold work and progress with its owner",
+    () =>
+      Effect.gen(function* () {
+        const done = yield* Deferred.make<void>()
+        let cancelled = false
+        const refused = AiError.make({
+          module: "test",
+          method: "streamText",
+          reason: new AiError.InvalidRequestError({
+            description: "rejected second request",
+          }),
+        })
+        const { a, b, calls, progress } = yield* runOverlappingSends(
+          64,
+          (call, index, started, resume) => {
+            if (call === "summary")
+              return Stream.fromEffect(
+                Deferred.await(resume).pipe(
+                  Effect.onInterrupt(() =>
+                    Effect.sync(() => {
+                      cancelled = true
+                    }),
+                  ),
+                ),
+              ).pipe(
+                Stream.flatMap(() =>
+                  Stream.fromIterable(text("valid summary")),
+                ),
+                Stream.ensuring(Deferred.succeed(done, undefined)),
+              )
+            if (index === 2)
+              return Stream.fromEffect(
+                Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(done)),
+                ),
+              ).pipe(
+                Stream.flatMap(() => Stream.fromIterable(text("answered"))),
+              )
+            return Stream.fail(refused)
+          },
+        )
+        assert.deepStrictEqual(a, Exit.succeed("answered"))
+        assert.strictEqual(Option.getOrThrow(Exit.findErrorOption(b)), refused)
+        assert.deepStrictEqual(calls, ["summary", "main", "main"])
+        assert.isFalse(cancelled)
+        assert.deepStrictEqual(progress, [
+          ["A", "CompactionStarted"],
+          ["A", "CompactionEnded"],
+        ])
+      }),
+  )
+})
+
 describe("Agent overflow compaction", () => {
   // Large window: the threshold never fires, only the overflow path can.
   const bigWindow = {
@@ -1501,6 +1760,40 @@ describe("Agent overflow compaction", () => {
     reserveTokens: 1_000,
     keepRecentTokens: 9_000,
   }
+
+  it.effect("balances progress across an overflow timeout and retry", () =>
+    Effect.gen(function* () {
+      const stalled = yield* Deferred.make<void>()
+      const turn = yield* runAgentCollect({
+        history: fatHistory,
+        compaction: bigWindow,
+        turnTimeout: Duration.seconds(1),
+        respond: (_call, index) => {
+          switch (index) {
+            case 0:
+              return Stream.fail(contextLengthError)
+            case 1:
+              Deferred.doneUnsafe(stalled, Exit.void)
+              return Stream.fromEffect(Effect.never)
+            case 2:
+              return Stream.fromIterable(text("RECOVERED-SUMMARY"))
+            default:
+              return Stream.fromIterable(text("recovered"))
+          }
+        },
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(stalled)
+      yield* TestClock.adjust("1 second")
+      const { exit, calls, outputs } = yield* Fiber.join(turn)
+      assert.deepStrictEqual(exit, Exit.succeed("recovered"))
+      assert.deepStrictEqual(
+        calls.map((call) => call.isSummarizer),
+        [false, true, true, false],
+      )
+      assert.strictEqual(outputsOfTag(outputs, "CompactionStarted").length, 1)
+      assert.strictEqual(outputsOfTag(outputs, "CompactionEnded").length, 1)
+    }),
+  )
 
   it.live(
     "can compact again after a timeout interrupts the first overflow summary",
