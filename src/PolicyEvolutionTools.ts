@@ -17,6 +17,7 @@ import {
   maxSourceLength,
   StateClauseRuntime,
 } from "./stateclause/StateClauseRuntime.ts"
+import { tripIntervalSamples } from "./stateclause/TripAnalysis.ts"
 
 // Reject unpaired surrogates before UTF-8 persistence could change the
 // reviewed text into a different policy.
@@ -92,16 +93,30 @@ interface Proposal {
   readonly evidence: typeof ApprovalEvidence.Type
 }
 
+// Expose the exact flat JSON Schema (properties, required, additionalProperties:
+// false) to Tool.getJsonSchema while still rejecting excess fields at decode time.
 const parameters = <const Fields extends Schema.Struct.Fields>(
   fields: Fields,
-) =>
-  Schema.JsonObject.check(
+) => {
+  const struct = Schema.Struct(fields)
+  const jsonSchema = {
+    ...Schema.toJsonSchemaDocument(struct).schema,
+    additionalProperties: false,
+  }
+  return Schema.Json.check(
     Schema.makeFilter(
       (input) =>
-        Object.keys(input).every((key) => Object.hasOwn(fields, key)) ||
+        (typeof input === "object" &&
+          input !== null &&
+          !Array.isArray(input) &&
+          Object.keys(input).every((key) => Object.hasOwn(fields, key))) ||
         "Unexpected field",
+      {
+        toJsonSchema: () => jsonSchema,
+      },
     ),
-  ).pipe(Schema.decodeTo(Schema.Struct(fields)))
+  ).pipe(Schema.decodeTo(struct))
+}
 
 /** Provide as Agent's loopTools. All tool calls stay on the host. */
 export const PolicyEvolutionTools = Toolkit.make(
@@ -252,7 +267,13 @@ const verify = Effect.fnUntraced(function* (
       }
     }
   }
-  for (const count of [3, 4, 5, 10]) {
+  const tripCounts = tripIntervalSamples(source, 3)
+  if (!tripCounts) {
+    return yield* unsafe(
+      "trip must be statically verifiable as true from the third consecutive failure.",
+    )
+  }
+  for (const count of tripCounts) {
     if (!(yield* compiled.trip(count))) {
       return yield* unsafe(
         "trip must be true from the third consecutive failure.",
@@ -408,6 +429,10 @@ export const layer = <R = never>({
           }
           const proposal = { base: current, source, evidence }
           yield* checkBase(store, proposal)
+          // Replaces any un-taken pending proposal. Proposals already taken by
+          // apply_policy_patch for host confirmation remain unaffected; if an
+          // in-flight confirmation writes a new version, this proposal fails
+          // with conflict on apply.
           yield* Ref.set(pending, proposal)
           return structuredClone(evidence)
         }),

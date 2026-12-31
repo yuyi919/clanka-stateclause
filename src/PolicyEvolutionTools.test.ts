@@ -8,6 +8,7 @@ import * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
+import * as Tool from "effect/ai/Tool"
 import * as TestClock from "effect/testing/TestClock"
 import {
   type PolicyConfirmation,
@@ -142,6 +143,30 @@ describe("mandatory policy checks", () => {
       defaultSnapshot.source
         .replace(">= 3", ">= 4")
         .replace(" [ruleset trip(event)]", ""),
+      /trip/,
+    ],
+    [
+      "skipping the sixth consecutive failure",
+      "| event.consecutive >= 3 => true",
+      "| event.consecutive == 6 => false\n    | event.consecutive >= 3 => true",
+      /trip/,
+    ],
+    [
+      "an upper-bounded breaker rule",
+      "| event.consecutive >= 3 => true",
+      "| event.consecutive >= 3 and event.consecutive < 100 => true",
+      /trip/,
+    ],
+    [
+      "an arithmetic exception in trip",
+      "| event.consecutive >= 3 => true",
+      "| event.consecutive * 2 == 12 => false\n    | event.consecutive >= 3 => true",
+      /trip/,
+    ],
+    [
+      "non-linear arithmetic in trip (fail closed)",
+      "| event.consecutive >= 3 => true",
+      "| event.consecutive * event.consecutive == 36 => false\n    | event.consecutive >= 3 => true",
       /trip/,
     ],
   ] as const) {
@@ -512,9 +537,10 @@ describe("host confirmation", () => {
           },
         })
         const replaced = yield* f.propose
-        const after = patch.after + " // $& \u001b[2J\u202e"
+        const after = "event.consecutive >= 2 => true // $& \u001b[2J\u202e"
         const proposal = yield* f.call("propose_policy_patch", {
-          ...patch,
+          version: patch.version,
+          before: "event.consecutive >= 3 => true",
           after,
         })
         yield* Effect.flip(f.apply(replaced.proposalId))
@@ -524,6 +550,78 @@ describe("host confirmation", () => {
         assert.strictEqual(confirmations, 1)
         assert.strictEqual(f.writes(), 1)
         assert.include((yield* f.call("validate_sc", {})).source, after)
+      }),
+  )
+})
+
+describe("patch tool schema and in-flight confirmation isolation", () => {
+  it("exposes required fields and additionalProperties: false via Tool.getJsonSchema", () => {
+    const proposeSchema = Tool.getJsonSchema(
+      PolicyEvolutionTools.tools.propose_policy_patch,
+    ) as Record<string, unknown>
+    assert.strictEqual(proposeSchema.type, "object")
+    assert.strictEqual(proposeSchema.additionalProperties, false)
+    assert.deepStrictEqual(proposeSchema.required, [
+      "version",
+      "before",
+      "after",
+    ])
+    assert.hasAllKeys(proposeSchema.properties as Record<string, unknown>, [
+      "version",
+      "before",
+      "after",
+    ])
+
+    const applySchema = Tool.getJsonSchema(
+      PolicyEvolutionTools.tools.apply_policy_patch,
+    ) as Record<string, unknown>
+    assert.strictEqual(applySchema.type, "object")
+    assert.strictEqual(applySchema.additionalProperties, false)
+    assert.deepStrictEqual(applySchema.required, ["proposalId"])
+    assert.hasAllKeys(applySchema.properties as Record<string, unknown>, [
+      "proposalId",
+    ])
+  })
+
+  it.effect(
+    "keeps an in-flight confirmation isolated when a newer proposal is created",
+    () =>
+      Effect.gen(function* () {
+        const firstInFlight = yield* Deferred.make<void>()
+        const releaseFirst = yield* Deferred.make<void>()
+        let confirmCalls = 0
+        const f = yield* fixture({
+          confirm: (challenge) =>
+            Effect.gen(function* () {
+              confirmCalls++
+              if (confirmCalls === 1) {
+                yield* Deferred.succeed(firstInFlight, undefined)
+                yield* Deferred.await(releaseFirst)
+              }
+              return Redacted.value(challenge.token)
+            }),
+        })
+
+        const first = yield* f.propose
+        const applyFirst = yield* Effect.forkChild(f.apply(first.proposalId))
+        yield* Deferred.await(firstInFlight)
+
+        // Creating a second proposal while the first is awaiting host
+        // confirmation does not cancel or replace the in-flight confirmation.
+        const second = yield* f.call("propose_policy_patch", {
+          ...patch,
+          after: "event.consecutive >= 1",
+        })
+        yield* Deferred.succeed(releaseFirst, undefined)
+        const applied = yield* Fiber.join(applyFirst)
+        assert.strictEqual(applied.version, "v2")
+        assert.strictEqual(f.writes(), 1)
+
+        // Once the first proposal commits a new version, applying the second
+        // fails with conflict rather than overwriting the newer snapshot.
+        const staleSecond = yield* Effect.flip(f.apply(second.proposalId))
+        assert.propertyVal(staleSecond, "kind", "conflict")
+        assert.strictEqual(f.writes(), 1)
       }),
   )
 })
