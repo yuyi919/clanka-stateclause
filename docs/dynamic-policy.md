@@ -1,0 +1,125 @@
+# Dynamic tool policies
+
+Run the policy commands from the project root. They work offline without a
+model, credentials, a model cache, or an MCP server. Clanka reads one complete
+StateClause document, in this order.
+
+1. `./.clanka/policy.sc` in the current directory, or the SDK's `directory`.
+2. `~/.config/clanka/policy.sc` in the user's home, or the SDK's `home`.
+3. The bundled [default policy](../policies/default.sc).
+
+The first applicable document determines the policy. There is no parent
+directory search or rule merging. The user policy path stays under the home
+directory even when `XDG_CONFIG_HOME` changes the model cache location. Use
+regular UTF-8 files and real policy directories. Clanka rejects symlinks at the
+file or policy directory.
+
+## Try it offline
+
+After `pnpm build`, run the following from the repository root to work in a
+fresh directory with an isolated home. The installed CLI accepts the same
+arguments as `node "$cli"`.
+
+```sh
+cli="$PWD/dist/bin/cli.mjs"
+work=$(mktemp -d)
+(
+  export HOME="$work/home"
+  mkdir -p "$HOME/.config/clanka" "$work/project/.clanka"
+  cd "$work/project" || exit 1
+  node "$cli" policy status
+  node "$cli" policy show > candidate.sc
+  node "$cli" policy validate candidate.sc && mv candidate.sc "$HOME/.config/clanka/policy.sc"
+  node "$cli" policy status
+  cp "$HOME/.config/clanka/policy.sc" .clanka/policy.sc
+  node "$cli" policy status
+)
+```
+
+The three status reports should show `builtin`, `user`, then `project`. Edit
+`$work/project/.clanka/policy.sc` to test a change. For instance, changing
+`event.consecutive >= 3` to `event.consecutive >= 2` trips the rule one failure
+earlier. Run these commands from the same shell to check the edit.
+
+```sh
+(
+  export HOME="$work/home"
+  cd "$work/project" || exit 1
+  node "$cli" policy validate
+  node "$cli" policy status
+)
+```
+
+- `clanka policy status` prints JSON with the effective `origin`, opaque
+  `version`, store-local `revision` and `issues`. Check the issues even if a
+  usable policy is available.
+- `clanka policy show` writes only the effective source to stdout. Diagnostics
+  go to stderr. Redirect to a separate candidate file to avoid truncating the
+  active policy before the command starts.
+- `clanka policy validate` exits with status 1 and reports issues on stderr
+  when discovery encountered an invalid document. An explicit file argument
+  checks only that candidate, without installing it. Success prints
+  `{"valid":true}`. The compiler and the
+  [Clanka contract](ARCHITECTURE-STATECLAUSE.md#shared-contracts) must both pass.
+
+Try renaming `RESET` throughout the project document. The result can still be
+valid StateClause, but the Clanka contract requires that event. The next
+`policy validate` fails with a contract diagnostic. A new `policy status`
+process reports the valid user file and the project issue.
+
+## Keep a snapshot in an Effect session
+
+```ts
+import { StateClause } from "clanka"
+import * as DynamicPolicy from "clanka/PolicyStore"
+import { Effect, Layer } from "effect"
+
+const policies = DynamicPolicy.layer({ directory: process.cwd() }).pipe(
+  Layer.provide(StateClause.StateClauseRuntime.layer),
+)
+
+const inspect = Effect.gen(function* () {
+  const store = yield* StateClause.PolicyStore
+  const snapshot = yield* store.current
+  const trips = yield* snapshot.policy.trip(2)
+  return { version: snapshot.version, issues: snapshot.issues, trips }
+})
+
+console.log(await Effect.runPromise(inspect.pipe(Effect.provide(policies))))
+```
+
+Provide the layer once around a session. Every `yield* store.current` reads the
+files again, including changes that preserve timestamps. Use that snapshot for
+the entire operation and its outcome. The layer retains a verified policy for
+each origin it has used. A broken edit keeps that origin's last good source,
+compiled policy and version, and adds diagnostics. A cold process has no such
+history and falls through to the next valid origin. Deleting a file removes its
+override. A repair clears the issue on the next read. Revisions advance on
+effective version changes and restart in each store.
+
+To commit an approved change in the same session, pass the reviewed source
+and the `snapshot.version` used to prepare it to this Effect.
+
+```ts
+const install = (approvedSource: string, expectedVersion: string) =>
+  StateClause.PolicyStore.use((store) =>
+    store.replace({ source: approvedSource, expectedVersion }),
+  )
+```
+
+Writes default to a project override even when the proposal started from the
+user policy. An explicit `target: "user"` requires that no project override is
+present. Any discovery issue blocks replacement. Repair the invalid file
+first. For `PolicyError` with `kind: "conflict"`, inspect the current snapshot
+and review the edited source again before retrying.
+
+Store writers take the project's `policy.sc.lock` directory first. Writes based
+on a user or builtin snapshot also hold the shared user lock through rename,
+including when creating a project override. This may create the home and user
+configuration directories. Updating an existing project policy requires only
+the project lock. Each writer stages a private file in the destination
+directory, syncs it and rechecks the on-disk version before atomic rename.
+Concurrent store instances follow the same lock protocol. External editors
+that ignore it can still race the final rename. Use trusted project and home
+roots. After a process crash, verify that no writer is running before removing
+an abandoned empty lock directory or a leftover temporary file.

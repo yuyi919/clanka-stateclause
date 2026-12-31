@@ -1,0 +1,319 @@
+/**
+ * File-backed implementation of the StateClause PolicyStore service.
+ *
+ * @since 1.0.0
+ */
+import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
+import * as Semaphore from "effect/Semaphore"
+import { hash, randomUUID } from "node:crypto"
+import { constants, type BigIntStats } from "node:fs"
+import * as fs from "node:fs/promises"
+import { homedir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import {
+  defaultSnapshot,
+  PolicyError,
+  type PolicySnapshot,
+  PolicyStore,
+  type PolicyUpdate,
+} from "./stateclause/Policy.ts"
+import {
+  maxSourceLength,
+  StateClauseRuntime,
+} from "./stateclause/StateClauseRuntime.ts"
+
+type Origin = Exclude<PolicySnapshot["origin"], "builtin">
+type Verified = Omit<PolicySnapshot, "revision" | "issues">
+
+interface Location {
+  readonly origin: Origin
+  readonly file: string
+}
+
+const failure = (kind: PolicyError["kind"], message: string) =>
+  new PolicyError({ kind, message })
+
+const conflict = () =>
+  failure(
+    "conflict",
+    "Policy changed or is invalid. Check policy status and retry.",
+  )
+
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: run,
+    catch: (error) =>
+      error instanceof PolicyError
+        ? error
+        : failure("io", "Could not access policy file"),
+  })
+
+// Include the contents even when editors preserve the timestamp and file size.
+// The inode changes on each of our atomic replacements, including A → B → A.
+const versionOf = (origin: Origin, info: BigIntStats, source: string) =>
+  origin +
+  ":" +
+  hash("sha256", [info.dev, info.ino, info.mtimeNs, source].join(":"))
+
+async function readFile(file: string) {
+  if (!(await fs.lstat(file)).isFile()) {
+    throw failure("unsafe", "Expected a regular policy file, without symlinks")
+  }
+  const handle = await fs.open(
+    file,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  )
+  try {
+    const info = await handle.stat({ bigint: true })
+    if (!info.isFile())
+      throw failure("unsafe", "Expected a regular policy file")
+    // A UTF-16 code unit encodes to at most three bytes. Bound even a file
+    // growing after stat, and reject malformed UTF-8 instead of repairing it.
+    if (info.size > maxSourceLength * 3) {
+      throw failure("invalid", "Policy file exceeds the StateClause size limit")
+    }
+    const buffer = Buffer.alloc(Number(info.size) + 1)
+    const { bytesRead: length } = await handle.read(buffer)
+    if (
+      length !== Number(info.size) ||
+      info.ctimeNs !== (await handle.stat({ bigint: true })).ctimeNs
+    ) {
+      throw conflict()
+    }
+    try {
+      const source = new TextDecoder("utf-8", {
+        fatal: true,
+        ignoreBOM: true,
+      }).decode(buffer.subarray(0, length))
+      return { source, info }
+    } catch {
+      throw failure("invalid", "Policy file must contain valid UTF-8")
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
+async function checkDirectory(directory: string, create: boolean) {
+  if (create) {
+    try {
+      await fs.mkdir(directory, { mode: 0o700 })
+    } catch (error) {
+      if (!(
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "EEXIST"
+      )) {
+        throw error
+      }
+    }
+  }
+  if (!(await fs.lstat(directory)).isDirectory()) {
+    throw failure("unsafe", "Policy directories must not be symlinks")
+  }
+}
+
+async function checkDirectories({ file, origin }: Location, create: boolean) {
+  const directory = dirname(file)
+  if (origin === "user") {
+    const config = dirname(directory)
+    await checkDirectory(dirname(config), create)
+    await checkDirectory(config, create)
+  }
+  await checkDirectory(directory, create)
+}
+
+async function read(location: Location) {
+  try {
+    await checkDirectories(location, false)
+    const { source, info } = await readFile(location.file)
+    const { origin } = location
+    return { origin, source, version: versionOf(origin, info, source) }
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT")
+      return undefined
+    throw error
+  }
+}
+
+/** Validate an explicit candidate without installing it. */
+export const validateFile = Effect.fn("PolicyStore.validateFile")(function* (
+  file: string,
+) {
+  const { source } = yield* io(() => readFile(file))
+  const runtime = yield* StateClauseRuntime
+  yield* runtime.compile(source)
+})
+
+async function locked<A>(location: Location, run: () => Promise<A>) {
+  await checkDirectories(location, true)
+  const lock = location.file + ".lock"
+  try {
+    await fs.mkdir(lock, { mode: 0o700 })
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+      throw failure("conflict", "Another policy writer holds policy.sc.lock")
+    }
+    throw error
+  }
+  try {
+    return await run()
+  } finally {
+    await fs.rmdir(lock)
+  }
+}
+
+async function write(
+  project: Location,
+  user: Location,
+  origin: PolicySnapshot["origin"],
+  { source, expectedVersion, target = "project" }: PolicyUpdate,
+) {
+  const location = target === "user" ? user : project
+  const commit = async () => {
+    const temporary = location.file + "." + randomUUID() + ".tmp"
+    const handle = await fs.open(temporary, "wx", 0o600)
+    try {
+      let info: BigIntStats
+      try {
+        await handle.writeFile(source)
+        await handle.sync()
+        info = await handle.stat({ bigint: true })
+      } finally {
+        await handle.close()
+      }
+      // Compare the raw, highest-priority file just before publishing. Using
+      // current here would hide a changed, invalid file behind a good snapshot.
+      const disk =
+        (await read(project)) ?? (await read(user)) ?? defaultSnapshot
+      if (
+        disk.version !== expectedVersion ||
+        (target === "user" && disk.origin === "project")
+      )
+        throw conflict()
+      await fs.rename(temporary, location.file)
+      return versionOf(location.origin, info, source)
+    } catch (error) {
+      await fs.rm(temporary, { force: true })
+      throw error
+    }
+  }
+  // Other projects share the user file. Protect its contents or absence
+  // through rename whenever the current version depends on it.
+  return locked(project, () =>
+    origin === "project" ? commit() : locked(user, commit),
+  )
+}
+
+/**
+ * Build once per project/session. Every observation checks the files again,
+ * while compiled policies and fallbacks belong only to this layer instance.
+ */
+export const layer = (
+  options: {
+    readonly directory?: string
+    readonly home?: string
+  } = {},
+) =>
+  Layer.effect(
+    PolicyStore,
+    Effect.gen(function* () {
+      const runtime = yield* StateClauseRuntime
+      const mutex = yield* Semaphore.make(1)
+      const local = resolve(options.directory ?? process.cwd(), ".clanka")
+      const config = resolve(options.home ?? homedir(), ".config")
+      const project: Location = {
+        origin: "project",
+        file: join(local, "policy.sc"),
+      }
+      const user: Location = {
+        origin: "user",
+        file: join(config, "clanka", "policy.sc"),
+      }
+      const verified = new Map<Origin, Verified>()
+      let active = defaultSnapshot
+
+      const select = (candidate: Verified, issues: Array<string>) => {
+        const changed = candidate.version !== active.version
+        if (changed || issues.length || active.issues.length) {
+          active = Object.freeze({
+            ...candidate,
+            revision: active.revision + Number(changed),
+            issues: Object.freeze(issues),
+          })
+        }
+        return active
+      }
+
+      const load = Effect.fnUntraced(function* (location: Location) {
+        const file = yield* io(() => read(location))
+        if (!file) {
+          verified.delete(location.origin)
+          return undefined
+        }
+        const previous = verified.get(file.origin)
+        if (previous?.version === file.version) return previous
+        const policy =
+          previous?.source === file.source
+            ? previous.policy
+            : Object.freeze(yield* runtime.compile(file.source))
+        const candidate = { ...file, policy }
+        verified.set(file.origin, candidate)
+        return candidate
+      })
+
+      const refresh = Effect.gen(function* () {
+        const issues: Array<string> = []
+        for (const location of [project, user]) {
+          const candidate = yield* load(location).pipe(
+            Effect.catch((error) => {
+              issues.push(`${location.origin} [${error.kind}] ${error.message}`)
+              return Effect.succeed(verified.get(location.origin))
+            }),
+          )
+          if (candidate) return select(candidate, issues)
+        }
+        return select(defaultSnapshot, issues)
+      })
+
+      const replace = Effect.fn("PolicyStore.replace")(function* ({
+        source,
+        expectedVersion,
+        target = "project",
+      }: PolicyUpdate) {
+        if (target !== "user" && target !== "project") {
+          return yield* failure(
+            "unsafe",
+            "Expected a project or user policy target",
+          )
+        }
+        if (!source.isWellFormed())
+          return yield* failure("invalid", "Expected valid Unicode")
+        const policy = Object.freeze(yield* runtime.compile(source))
+        const before = yield* refresh
+        if (
+          before.version !== expectedVersion ||
+          before.issues.length ||
+          (target === "user" && before.origin === "project")
+        ) {
+          return yield* conflict()
+        }
+        return yield* io(() =>
+          write(project, user, before.origin, {
+            source,
+            expectedVersion,
+            target,
+          }),
+        ).pipe(
+          Effect.map((version) => {
+            const candidate = { origin: target, source, version, policy }
+            verified.set(target, candidate)
+            return select(candidate, [])
+          }),
+          Effect.uninterruptible,
+        )
+      }, mutex.withPermit)
+      return PolicyStore.of({ current: mutex.withPermit(refresh), replace })
+    }),
+  )

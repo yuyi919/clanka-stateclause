@@ -2,6 +2,7 @@
 import * as Effect from "effect/Effect"
 import * as Prompt from "effect/cli/Prompt"
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient"
+import * as Argument from "effect/cli/Argument"
 import * as Command from "effect/cli/Command"
 import * as Flag from "effect/cli/Flag"
 import * as GlobalFlag from "effect/cli/GlobalFlag"
@@ -20,6 +21,9 @@ import * as McpServers from "./McpServers.ts"
 import * as ModelLayer from "./ModelLayer.ts"
 import * as ModelsRepo from "./ModelsRepo.ts"
 import * as OpenAiCompat from "./OpenAiCompat.ts"
+import * as DynamicPolicy from "./PolicyStore.ts"
+import { PolicyStore } from "./stateclause/Policy.ts"
+import { StateClauseRuntime } from "./stateclause/StateClauseRuntime.ts"
 import * as Stream from "effect/Stream"
 import * as Stdio from "effect/Stdio"
 import { pipe } from "effect/Function"
@@ -393,6 +397,83 @@ const reasoning = Config.schema(Acp.ThoughtLevel, "CLANKA_REASONING").pipe(
   Config.withDefault("medium"),
 )
 
+// The policy commands are local file operations. Keep the model cache, provider
+// configuration and interactive authentication out of their execution path.
+const AgentServices = Layer.mergeAll(
+  ModelsRepo.ModelsRepo.layerModelsDev().pipe(
+    Layer.provideMerge([Kvs, HttpClientLive]),
+  ),
+  GlobalWebSocket.layerWebSocketConstructor,
+  DeviceCodeHandler.layerConsole,
+  AuthCodeHandler.layerPrompt.pipe(Layer.provide(NodeServices.layer)),
+)
+
+const currentPolicy = PolicyStore.use((store) => store.current)
+
+const policy = Command.make("policy").pipe(
+  Command.withDescription(
+    "Inspect and validate local StateClause tool policies offline",
+  ),
+  Command.withSubcommands([
+    Command.make("status", {}, () =>
+      Effect.gen(function* () {
+        const { origin, version, revision, issues } = yield* currentPolicy
+        console.log(JSON.stringify({ origin, version, revision, issues }))
+      }),
+    ).pipe(
+      Command.withDescription(
+        "Print the effective origin, version, revision and diagnostics as JSON",
+      ),
+    ),
+    Command.make("show", {}, () =>
+      Effect.gen(function* () {
+        const { source, issues } = yield* currentPolicy
+        if (issues.length) console.error(JSON.stringify({ issues }))
+        process.stdout.write(source)
+      }),
+    ).pipe(
+      Command.withDescription(
+        "Write the effective StateClause source to stdout",
+      ),
+    ),
+    Command.make(
+      "validate",
+      {
+        file: Argument.String("file").pipe(
+          Argument.withDescription(
+            "Check a candidate file instead of the discovered policy",
+          ),
+          Argument.optional,
+        ),
+      },
+      ({ file }) =>
+        Effect.gen(function* () {
+          const issues = Option.isSome(file)
+            ? yield* DynamicPolicy.validateFile(file.value).pipe(
+                Effect.match({
+                  onFailure: (error) => [`[${error.kind}] ${error.message}`],
+                  onSuccess: () => [],
+                }),
+              )
+            : (yield* currentPolicy).issues
+          if (issues.length) {
+            console.error(JSON.stringify({ valid: false, issues }))
+            process.exitCode = 1
+          } else {
+            console.log(JSON.stringify({ valid: true }))
+          }
+        }),
+    ).pipe(
+      Command.withDescription(
+        "Check StateClause validation and Clanka event and rule signatures",
+      ),
+    ),
+  ]),
+  Command.provide(
+    DynamicPolicy.layer().pipe(Layer.provideMerge(StateClauseRuntime.layer)),
+  ),
+)
+
 const acp = Command.make("acp", {
   model: acpModel,
   fetch,
@@ -461,6 +542,7 @@ const acp = Command.make("acp", {
       compactionConfig(flags),
     ),
   ),
+  Command.provide(AgentServices),
 )
 
 Command.make("clanka", {
@@ -564,19 +646,12 @@ Command.make("clanka", {
       openAiCompatModels(flags),
     ),
   ),
-  Command.withSubcommands([acp]),
+  Command.provide(AgentServices),
+  Command.withSubcommands([acp, policy]),
   Command.withGlobalFlags([ReportedVersion]),
   Command.run({
     version,
   }),
-  Effect.provide([
-    NodeServices.layer,
-    ModelsRepo.ModelsRepo.layerModelsDev().pipe(
-      Layer.provideMerge([Kvs, HttpClientLive]),
-    ),
-    GlobalWebSocket.layerWebSocketConstructor,
-    DeviceCodeHandler.layerConsole,
-    AuthCodeHandler.layerPrompt.pipe(Layer.provide(NodeServices.layer)),
-  ]),
+  Effect.provide(NodeServices.layer),
   NodeRuntime.runMain,
 )
