@@ -1604,6 +1604,155 @@ describe("Agent auto-compaction", () => {
   )
 })
 
+const runOverlappingSends = (
+  thresholdTokens: number,
+  respond: (
+    call: "main" | "summary",
+    index: number,
+    started: Deferred.Deferred<void>,
+    resume: Deferred.Deferred<void>,
+  ) => Stream.Stream<Response.StreamPartEncoded, AiError.AiError>,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>()
+      const resume = yield* Deferred.make<void>()
+      const calls: Array<string> = []
+      const progress: Array<[string, string]> = []
+      const model = yield* LanguageModel.make({
+        generateText: () => Effect.die("Unexpected non-streaming request"),
+        streamText: ({ tools }) => {
+          const call = tools.length ? "main" : "summary"
+          return respond(call, calls.push(call), started, resume)
+        },
+      })
+      const agent = yield* Agent.make.pipe(
+        Effect.provideService(AgentExecutor.AgentExecutor, makeExecutor()),
+      )
+      const services = Layer.mergeAll(
+        Layer.succeed(LanguageModel.LanguageModel, model),
+        Layer.succeed(Model.ProviderName, "test-provider"),
+        Layer.succeed(Model.ModelName, "test-model"),
+        Agent.ConversationMode.layer(true),
+        Compaction.CompactionConfig.layer({
+          thresholdTokens,
+          keepRecentTokens: 8,
+        }),
+      )
+      const send = (name: string) =>
+        agent.send({ prompt: [user(filler("past", 4000)), user(name)] }).pipe(
+          Effect.flatMap(
+            Stream.runForEach((part) =>
+              Effect.sync(() => {
+                if (
+                  part._tag === "CompactionStarted" ||
+                  part._tag === "CompactionEnded"
+                )
+                  progress.push([name, part._tag])
+              }),
+            ),
+          ),
+          Effect.catchTag("AgentFinished", (finished) =>
+            Effect.succeed(finished.summary),
+          ),
+          Effect.provide(services),
+          Effect.exit,
+        )
+      const first = yield* send("A").pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      const b = yield* send("B")
+      yield* Deferred.succeed(resume, undefined)
+      const a = yield* Fiber.join(first)
+      return { a, b, calls, progress }
+    }),
+  )
+
+describe("overlapping sends on one history", () => {
+  it.effect(
+    "keeps a forced rewrite's final retry local to the model call",
+    () =>
+      Effect.gen(function* () {
+        const { a, b, calls, progress } = yield* runOverlappingSends(
+          1_000_000,
+          (call, index, started, resume) => {
+            if (call === "summary") return Stream.fromIterable(text("summary"))
+            if (index === 1) return Stream.fail(contextLengthError)
+            if (index === 3)
+              return Stream.fromEffect(
+                Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(resume)),
+                ),
+              ).pipe(Stream.flatMap(() => Stream.fail(contextLengthError)))
+            return Stream.fromIterable(text("answered"))
+          },
+        )
+        assert.deepStrictEqual(b, Exit.succeed("answered"))
+        assert.deepStrictEqual(calls, ["main", "summary", "main", "main"])
+        assert.strictEqual(
+          Option.getOrThrow(Exit.findErrorOption(a)),
+          contextLengthError,
+        )
+        assert.deepStrictEqual(progress, [
+          ["A", "CompactionStarted"],
+          ["A", "CompactionEnded"],
+        ])
+      }),
+  )
+
+  it.effect(
+    "leaves a concurrent run's threshold work and progress with its owner",
+    () =>
+      Effect.gen(function* () {
+        const done = yield* Deferred.make<void>()
+        let cancelled = false
+        const refused = AiError.make({
+          module: "test",
+          method: "streamText",
+          reason: new AiError.InvalidRequestError({
+            description: "rejected second request",
+          }),
+        })
+        const { a, b, calls, progress } = yield* runOverlappingSends(
+          64,
+          (call, index, started, resume) => {
+            if (call === "summary")
+              return Stream.fromEffect(
+                Deferred.await(resume).pipe(
+                  Effect.onInterrupt(() =>
+                    Effect.sync(() => {
+                      cancelled = true
+                    }),
+                  ),
+                ),
+              ).pipe(
+                Stream.flatMap(() =>
+                  Stream.fromIterable(text("valid summary")),
+                ),
+                Stream.ensuring(Deferred.succeed(done, undefined)),
+              )
+            if (index === 2)
+              return Stream.fromEffect(
+                Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(done)),
+                ),
+              ).pipe(
+                Stream.flatMap(() => Stream.fromIterable(text("answered"))),
+              )
+            return Stream.fail(refused)
+          },
+        )
+        assert.deepStrictEqual(a, Exit.succeed("answered"))
+        assert.strictEqual(Option.getOrThrow(Exit.findErrorOption(b)), refused)
+        assert.deepStrictEqual(calls, ["summary", "main", "main"])
+        assert.isFalse(cancelled)
+        assert.deepStrictEqual(progress, [
+          ["A", "CompactionStarted"],
+          ["A", "CompactionEnded"],
+        ])
+      }),
+  )
+})
+
 describe("Agent overflow compaction", () => {
   // Large window: the threshold never fires, only the overflow path can.
   const bigWindow = {

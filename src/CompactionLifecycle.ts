@@ -26,13 +26,18 @@ import {
 import type * as AgentExecutor from "./AgentExecutor.ts"
 import * as Compaction from "./Compaction.ts"
 import { implementCompaction } from "./stateclause/generated/compaction.machine.ts"
+import { implementCompactionRetry } from "./stateclause/generated/compaction-retry.machine.ts"
 
 const machine = implementCompaction({})
+const retryMachine = implementCompactionRetry({})
+const [firstAttempt] = initialTransition(retryMachine)
 
 type History = MutableRef.MutableRef<Prompt.Prompt>
 type Summary = Option.Option<Compaction.CompactionResult>
 
 interface Pending {
+  /** A dedicated summarizer may outlive its run and has no run owner. */
+  readonly owner: Run | undefined
   readonly snapshot: Prompt.Prompt
   readonly split: Compaction.Split
   readonly fiber: Fiber.Fiber<Summary, AiError.AiError | Cause.TimeoutError>
@@ -88,6 +93,9 @@ const make = () => {
     )
     const clock = yield* Clock.Clock
     const timeoutMs = Duration.toMillis(run.turnTimeout)
+    // Each send advances one model call at a time. Other sends may share
+    // the history and its background work, but never this retry budget.
+    let attempt = firstAttempt
 
     // Reset the idle deadline on every streamed part, including non-text parts.
     const summarize = (
@@ -137,21 +145,21 @@ const make = () => {
       )
     })
     const finish =
-      (reason: Compaction.CompactionReason) =>
+      (reason: Compaction.CompactionReason, end = run.end) =>
       <E>(exit: Exit.Exit<Option.Option<Rewrite>, E>) =>
         Effect.sync(() => {
           if (Exit.isFailure(exit)) {
             lifecycle.send({
               type: Cause.hasInterruptsOnly(exit.cause) ? "CANCEL" : "FAILED",
             })
-            run.end(reason, Option.none())
+            end(reason, Option.none())
           } else if (Option.isNone(exit.value)) {
             lifecycle.send({
               type: reason === "threshold" ? "STALE" : "CANCEL",
             })
-            run.end(reason, Option.none())
+            end(reason, Option.none())
           } else if (lifecycle.send({ type: "SWAP" })) {
-            run.end(reason, exit.value)
+            end(reason, exit.value)
           }
         })
 
@@ -160,8 +168,9 @@ const make = () => {
       const exit = pending?.fiber.pollUnsafe()
       if (pending === undefined || exit === undefined) return Effect.void
       lifecycle.pending = undefined
+      const end = pending.owner?.end ?? run.end
       if (Exit.isFailure(exit)) {
-        run.end("threshold", Option.none())
+        end("threshold", Option.none())
         if (Cause.hasInterruptsOnly(exit.cause)) {
           lifecycle.send({ type: "CANCEL" })
           return Effect.void
@@ -178,12 +187,13 @@ const make = () => {
       }
       lifecycle.send({ type: "READY" })
       return prepare(pending.snapshot, exit.value).pipe(
-        Effect.onExit(finish("threshold")),
+        Effect.onExit(finish("threshold", end)),
         Effect.asVoid,
       )
     })
 
     const start = Effect.gen(function* () {
+      attempt = firstAttempt
       lifecycle.send({ type: "ROUND" })
       const snapshot = history.current
       if (
@@ -209,15 +219,27 @@ const make = () => {
           startImmediately: true,
         }),
       )
-      lifecycle.pending = { snapshot, split: split.value, fiber }
+      lifecycle.pending = {
+        owner: detached ? undefined : run,
+        snapshot,
+        split: split.value,
+        fiber,
+      }
     }).pipe(Effect.uninterruptible)
 
     const recover = Effect.gen(function* () {
+      if (attempt.status === "done") return false
+      // The history lock keeps the pending fiber stable. A caller cancelled
+      // while awaiting another run's work must not leave an urgent flag behind.
+      if (lifecycle.pending !== undefined)
+        yield* Fiber.await(lifecycle.pending.fiber)
       if (!lifecycle.send({ type: "OVERFLOW" })) return false
       if (lifecycle.pending !== undefined) {
-        yield* Fiber.await(lifecycle.pending.fiber)
         yield* settle
-        if (lifecycle.state === "Idle") return true
+        if (lifecycle.state === "Idle") {
+          attempt = transition(retryMachine, attempt, { type: "REUSED" })[0]
+          return true
+        }
       }
       if (lifecycle.state !== "Overflow") return false
 
@@ -230,7 +252,7 @@ const make = () => {
         return false
       }
       run.start("overflow")
-      return yield* summarize(snapshot, "overflow").pipe(
+      const rewrite = yield* summarize(snapshot, "overflow").pipe(
         Effect.retry({
           while: (error) => {
             if (error._tag !== "TimeoutError") return false
@@ -241,13 +263,16 @@ const make = () => {
         Effect.catchTag("TimeoutError", Effect.die),
         Effect.flatMap((result) => prepare(snapshot, result)),
         Effect.onExit(finish("overflow")),
-        Effect.map(Option.isSome),
       )
+      if (Option.isNone(rewrite)) return false
+      attempt = transition(retryMachine, attempt, { type: "FORCED" })[0]
+      return true
     })
 
     const close = Effect.suspend(() => {
-      lifecycle.send({ type: "END_RUN" })
       const pending = lifecycle.pending
+      if (pending?.owner && pending.owner !== run) return Effect.void
+      lifecycle.send({ type: "END_RUN" })
       if (pending === undefined || lifecycle.state === "Compacting")
         return Effect.void
       lifecycle.pending = undefined

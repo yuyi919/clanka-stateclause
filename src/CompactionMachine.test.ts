@@ -6,6 +6,7 @@ import {
   transition,
 } from "xstate"
 import { implementCompaction } from "./stateclause/generated/compaction.machine.ts"
+import { implementCompactionRetry } from "./stateclause/generated/compaction-retry.machine.ts"
 
 const machine = implementCompaction({})
 type Event = EventFromLogic<typeof machine>
@@ -66,16 +67,31 @@ describe("Compaction policy", () => {
     }
   })
 
-  it("permits one foreground timeout retry and one final model attempt", () => {
+  it("permits one foreground timeout retry and releases the history after swap", () => {
     const send = history()
     assert.strictEqual(send({ type: "OVERFLOW" }).state, "Overflow")
     assert.isFalse(send({ type: "TIMEOUT" }).retryTimeout)
-    assert.strictEqual(send({ type: "SWAP" }).state, "Retrying")
-    assert.isFalse(send({ type: "OVERFLOW" }).handled)
-    assert.strictEqual(send({ type: "ROUND" }).state, "Idle")
+    assert.strictEqual(send({ type: "SWAP" }).state, "Idle")
     send({ type: "OVERFLOW" })
     assert.strictEqual(send({ type: "TIMEOUT" }).state, "Overflow")
     assert.strictEqual(send({ type: "TIMEOUT" }).state, "Idle")
+  })
+
+  it("limits each model call to one forced rewrite even across overlapping sends", () => {
+    const retry = implementCompactionRetry({})
+    const [first] = initialTransition(retry)
+    const [afterBackground] = transition(retry, first, { type: "REUSED" })
+    assert.strictEqual(afterBackground.value, "AfterBackground")
+    for (const previous of [first, afterBackground]) {
+      const [last] = transition(retry, previous, { type: "FORCED" })
+      assert.strictEqual(last.value, "Retrying")
+      assert.strictEqual(last.status, "done")
+      assert.strictEqual(first.status, "active")
+    }
+    assert.strictEqual(
+      transition(retry, afterBackground, { type: "REUSED" })[0].status,
+      "done",
+    )
   })
 
   it("counts an awaited timeout toward the limit and lets 413 bypass cooldown", () => {

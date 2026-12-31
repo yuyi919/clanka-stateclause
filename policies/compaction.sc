@@ -69,14 +69,10 @@ machine Compaction {
   }
 
   // At most two quiet summaries per recovery, including one already awaited.
-  // A successful foreground rewrite buys exactly one final model attempt.
   state Overflow {
     on TIMEOUT [toBe(ctx.retryTimeout, true)] assign { retryTimeout = false }
-    on SWAP -> Retrying assign { remaining = 0, delay = 4 }
+    on SWAP -> Idle assign { remaining = 0, delay = 4 }
     on TIMEOUT | FAILED | CANCEL | END_RUN -> Resume
-  }
-  state Retrying {
-    on ROUND | END_RUN -> Idle
   }
   choice Resume {
     match ctx.remaining {
@@ -84,4 +80,19 @@ machine Compaction {
       | _ => Cooldown
     }
   }
+}
+
+// A history may have overlapping sends. A fresh model call gets its own
+// retry budget. Other sends can use the history but cannot reset this gate.
+machine CompactionRetry {
+  events { REUSED FORCED }
+  initial First
+  state First {
+    on REUSED -> AfterBackground
+    on FORCED -> Retrying
+  }
+  state AfterBackground {
+    on REUSED | FORCED -> Retrying
+  }
+  final Retrying
 }

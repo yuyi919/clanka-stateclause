@@ -10,7 +10,11 @@ appended during summarization.
 Each history has its own [StateClause machine](../policies/compaction.sc).
 An Effect service owns the scoped work. A summary using the current model
 ends with its run. A separate `SummarizerModel` can carry work into the
-next send on the same history.
+next send on the same history. Overlapping sends share the history and
+background result. Each model call owns a separate `CompactionRetry`
+machine so a second send cannot reopen the first call's retry budget.
+Only the send that owns a run-scoped summary may cancel it. Its progress
+events stay on that send's stream.
 
 | Trigger                              | Result                                                                                                                                                          |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |

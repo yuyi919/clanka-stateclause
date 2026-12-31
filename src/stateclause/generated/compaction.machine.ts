@@ -223,7 +223,7 @@ function $configCompaction(impl: $CompactionImplementations) {
     return { target: "#Compaction.Resume" }
     },
     SWAP: ({ context, event }: { context: $CompactionContext, event: { type: "SWAP" } }, enqueue: $Enqueue) => {
-    return { target: "#Compaction.Retrying", context: {
+    return { target: "#Compaction.Idle", context: {
       remaining: 0,
       delay: 4
     } satisfies globalThis.Partial<$CompactionContext> }
@@ -236,16 +236,6 @@ function $configCompaction(impl: $CompactionImplementations) {
     },
     END_RUN: ({ context, event }: { context: $CompactionContext, event: { type: "END_RUN" } }, enqueue: $Enqueue) => {
     return { target: "#Compaction.Resume" }
-    }
-  }
-},
-      Retrying: {
-  on: {
-    ROUND: ({ context, event }: { context: $CompactionContext, event: { type: "ROUND" } }, enqueue: $Enqueue) => {
-    return { target: "#Compaction.Idle" }
-    },
-    END_RUN: ({ context, event }: { context: $CompactionContext, event: { type: "END_RUN" } }, enqueue: $Enqueue) => {
-    return { target: "#Compaction.Idle" }
     }
   }
 },
