@@ -48,6 +48,7 @@ class Lifecycle {
   readonly lock = Semaphore.makeUnsafe(1)
   pending: Pending | undefined
   failedInput: Compaction.Split | undefined
+  swaps = 0
 
   get state() {
     return this.snapshot.value
@@ -159,6 +160,7 @@ const make = () => {
             })
             end(reason, Option.none())
           } else if (lifecycle.send({ type: "SWAP" })) {
+            lifecycle.swaps++
             end(reason, exit.value)
           }
         })
@@ -229,44 +231,69 @@ const make = () => {
 
     const recover = Effect.gen(function* () {
       if (attempt.status === "done") return false
-      // The history lock keeps the pending fiber stable. A caller cancelled
-      // while awaiting another run's work must not leave an urgent flag behind.
-      if (lifecycle.pending !== undefined)
-        yield* Fiber.await(lifecycle.pending.fiber)
-      if (!lifecycle.send({ type: "OVERFLOW" })) return false
-      if (lifecycle.pending !== undefined) {
-        yield* settle
-        if (lifecycle.state === "Idle") {
-          attempt = transition(retryMachine, attempt, { type: "REUSED" })[0]
-          return true
-        }
-      }
-      if (lifecycle.state !== "Overflow") return false
+      // Await any in-flight background summary *outside* lifecycle.lock so its
+      // owner can still acquire the lock to cancel or finish without stalling.
+      // OVERFLOW is only sent once we re-acquire the lock, so cancelling this
+      // caller while awaiting never leaves an urgent flag behind.
+      let swapsBefore: number | undefined
+      while (true) {
+        const step = yield* lifecycle.lock.withPermit(
+          Effect.gen(function* () {
+            if (attempt.status === "done") return { done: false } as const
+            if (swapsBefore === undefined) swapsBefore = lifecycle.swaps
+            if (lifecycle.swaps > swapsBefore) {
+              attempt = transition(retryMachine, attempt, { type: "REUSED" })[0]
+              return { done: true } as const
+            }
+            const pending = lifecycle.pending
+            if (
+              pending !== undefined &&
+              pending.fiber.pollUnsafe() === undefined
+            ) {
+              return { wait: pending.fiber } as const
+            }
+            if (!lifecycle.send({ type: "OVERFLOW" }))
+              return { done: false } as const
+            if (lifecycle.pending !== undefined) {
+              yield* settle
+              if (lifecycle.state === "Idle") {
+                attempt = transition(retryMachine, attempt, {
+                  type: "REUSED",
+                })[0]
+                return { done: true } as const
+              }
+            }
+            if (lifecycle.state !== "Overflow") return { done: false } as const
 
-      const snapshot = history.current
-      if (
-        !config.enabled ||
-        Option.isNone(Compaction.split(snapshot, config.keepRecentTokens))
-      ) {
-        lifecycle.send({ type: "CANCEL" })
-        return false
+            const snapshot = history.current
+            if (
+              !config.enabled ||
+              Option.isNone(Compaction.split(snapshot, config.keepRecentTokens))
+            ) {
+              lifecycle.send({ type: "CANCEL" })
+              return { done: false } as const
+            }
+            run.start("overflow")
+            const rewrite = yield* summarize(snapshot, "overflow").pipe(
+              Effect.retry({
+                while: (error) => {
+                  if (error._tag !== "TimeoutError") return false
+                  lifecycle.send({ type: "TIMEOUT" })
+                  return lifecycle.state === "Overflow"
+                },
+              }),
+              Effect.catchTag("TimeoutError", Effect.die),
+              Effect.flatMap((result) => prepare(snapshot, result)),
+              Effect.onExit(finish("overflow")),
+            )
+            if (Option.isNone(rewrite)) return { done: false } as const
+            attempt = transition(retryMachine, attempt, { type: "FORCED" })[0]
+            return { done: true } as const
+          }),
+        )
+        if ("done" in step) return step.done
+        yield* Fiber.await(step.wait)
       }
-      run.start("overflow")
-      const rewrite = yield* summarize(snapshot, "overflow").pipe(
-        Effect.retry({
-          while: (error) => {
-            if (error._tag !== "TimeoutError") return false
-            lifecycle.send({ type: "TIMEOUT" })
-            return lifecycle.state === "Overflow"
-          },
-        }),
-        Effect.catchTag("TimeoutError", Effect.die),
-        Effect.flatMap((result) => prepare(snapshot, result)),
-        Effect.onExit(finish("overflow")),
-      )
-      if (Option.isNone(rewrite)) return false
-      attempt = transition(retryMachine, attempt, { type: "FORCED" })[0]
-      return true
     })
 
     const close = Effect.suspend(() => {
@@ -286,7 +313,7 @@ const make = () => {
       beforeCall: lifecycle.lock.withPermit(
         settle.pipe(Effect.andThen(start), Effect.andThen(settle)),
       ),
-      recover: lifecycle.lock.withPermit(recover),
+      recover,
       finish: lifecycle.lock.withPermit(Effect.andThen(settle, close)),
       cancel: lifecycle.lock.withPermit(close),
     }
