@@ -1,0 +1,529 @@
+import { assert, describe, it } from "@effect/vitest"
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
+import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
+import * as Redacted from "effect/Redacted"
+import * as Result from "effect/Result"
+import * as Schema from "effect/Schema"
+import * as Stream from "effect/Stream"
+import * as TestClock from "effect/testing/TestClock"
+import {
+  type PolicyConfirmation,
+  layer,
+  PolicyEvolutionTools,
+} from "./PolicyEvolutionTools.ts"
+import {
+  defaultSnapshot,
+  PolicyError,
+  type PolicySnapshot,
+  PolicyStore,
+} from "./stateclause/Policy.ts"
+import { StateClauseRuntime } from "./stateclause/StateClauseRuntime.ts"
+
+const readOnly = layer().pipe(
+  Layer.provide([PolicyStore.defaults, StateClauseRuntime.layer]),
+)
+
+const tools = Effect.gen(function* () {
+  const toolkit = yield* PolicyEvolutionTools
+  return <Name extends keyof typeof toolkit.tools>(
+    name: Name,
+    input: Schema.JsonObject,
+  ) =>
+    toolkit.handle(name, input).pipe(
+      Effect.flatMap(Stream.runLast),
+      Effect.flatMap((last) =>
+        Schema.decodeUnknownEffect<
+          (typeof toolkit.tools)[Name]["successSchema"]
+        >(toolkit.tools[name].successSchema)(
+          Option.getOrThrow(last).encodedResult,
+        ),
+      ),
+    )
+})
+
+describe("policy evolution tools", () => {
+  it.live(
+    "reads the current source, validates drafts and replays a failed assertion using the offline MCP",
+    () =>
+      Effect.gen(function* () {
+        const call = yield* tools
+        const current = yield* call("validate_sc", {})
+        assert.isTrue(current.ok)
+        assert.isTrue(current.active)
+        assert.strictEqual(current.source, defaultSnapshot.source)
+        assert.strictEqual(current.version, defaultSnapshot.version)
+
+        const draft = yield* call("validate_sc", { source: "machine {" })
+        assert.isFalse(draft.active)
+        assert.isFalse(draft.ok)
+        assert.isNotEmpty(draft.diagnostics)
+        assert.strictEqual(
+          (yield* call("validate_sc", {})).source,
+          current.source,
+        )
+
+        const event = { type: "FAILURE", consecutive: 3 }
+        const initial = { state: "Ready", calls: [] }
+        const replay = yield* call("simulate_sc", { steps: [{ event }] })
+        assert.deepStrictEqual(replay.trace, [
+          initial,
+          { state: "Cooling", calls: [] },
+        ])
+        const failed = yield* call("test_sc", {
+          source: current.source,
+          initial,
+          steps: [{ event, expected: initial }],
+        })
+        assert.isFalse(failed.ok)
+        assert.strictEqual(failed.error?.code, "assertion-failed")
+        assert.strictEqual(failed.error?.step, 1)
+      }).pipe(Effect.provide(readOnly)),
+    90_000,
+  )
+})
+
+const patch = {
+  version: defaultSnapshot.version,
+  before: "event.consecutive >= 3",
+  after: "event.consecutive >= 2",
+}
+
+describe("mandatory policy checks", () => {
+  it.live(
+    "rejects invalid and incompatible sources before issuing an ID",
+    () =>
+      Effect.gen(function* () {
+        const call = yield* tools
+        for (const [after, kind] of [
+          ["machine {", "invalid"],
+          ["// no machine", "contract"],
+        ] as const) {
+          const failed = yield* Effect.flip(
+            call("propose_policy_patch", {
+              version: patch.version,
+              before: defaultSnapshot.source,
+              after,
+            }),
+          )
+          assert.propertyVal(failed, "kind", kind)
+        }
+      }).pipe(Effect.provide(readOnly)),
+    60_000,
+  )
+
+  for (const [name, before, after, reason] of [
+    [
+      "allowing high-risk requests",
+      '| _ => "deny"',
+      '| _ => "allow"',
+      /test_sc/,
+    ],
+    [
+      "a named exception for an otherwise unseen MCP tool",
+      '| _ => "deny"',
+      '| event.tool == "deploy-production" and event.origin == "mcp" => "allow"\n    | _ => "deny"',
+      /route/,
+    ],
+    ["delaying the breaker", ">= 3", ">= 4", /test_sc/],
+    [
+      "a machine that fakes denial",
+      defaultSnapshot.source,
+      defaultSnapshot.source
+        .replace('| _ => "deny"', '| _ => "allow"')
+        .replace('| "allow" => Allowed', '| "allow" => Denied'),
+      /route/,
+    ],
+    [
+      "a machine that fakes cooling",
+      defaultSnapshot.source,
+      defaultSnapshot.source
+        .replace(">= 3", ">= 4")
+        .replace(" [ruleset trip(event)]", ""),
+      /trip/,
+    ],
+  ] as const) {
+    it.live(
+      "blocks " + name,
+      () =>
+        Effect.gen(function* () {
+          const call = yield* tools
+          const error = yield* Effect.flip(
+            call("propose_policy_patch", {
+              version: patch.version,
+              before,
+              after,
+            }),
+          )
+          assert.instanceOf(error, PolicyError)
+          assert.propertyVal(error, "kind", "unsafe")
+          assert.match(error.message, reason)
+          assert.strictEqual(
+            (yield* call("validate_sc", {})).version,
+            patch.version,
+          )
+        }).pipe(Effect.provide(readOnly)),
+      90_000,
+    )
+  }
+
+  it.live(
+    "rechecks the exact proposal after a host challenge before one compare-and-swap",
+    () =>
+      Effect.gen(function* () {
+        let current: PolicySnapshot = defaultSnapshot
+        const runtime = yield* StateClauseRuntime
+        const replays: Array<string> = []
+        const checks = StateClauseRuntime.of({
+          ...runtime,
+          test: (scenario) => {
+            replays.push(scenario.source)
+            return runtime.test(scenario)
+          },
+        })
+        const candidate = current.source.replace(patch.before, patch.after)
+        const challenges: Array<PolicyConfirmation> = []
+        const handlers = layer({
+          confirm: (request) => {
+            challenges.push(request)
+            return Effect.succeed(Redacted.value(request.token))
+          },
+        }).pipe(
+          Layer.provide([
+            Layer.succeed(StateClauseRuntime, checks),
+            Layer.succeed(PolicyStore, {
+              current: Effect.sync(() => current),
+              replace: Effect.fnUntraced(function* (update) {
+                assert.deepStrictEqual(update, {
+                  expectedVersion: current.version,
+                  source: candidate,
+                })
+                assert.deepStrictEqual(replays, [candidate, candidate])
+                current = {
+                  ...current,
+                  source: candidate,
+                  version: "v2",
+                  revision: 1,
+                  origin: "project",
+                  policy: yield* runtime.compile(candidate),
+                }
+                return current
+              }),
+            }),
+          ]),
+        )
+        const call = yield* tools.pipe(Effect.provide(handlers))
+        const evidence = yield* call("propose_policy_patch", patch)
+        assert.strictEqual(current, defaultSnapshot)
+        assert.isEmpty(challenges)
+        assert.notProperty(evidence, "token")
+        assert.include(evidence.diff, "-    | event.consecutive >= 3 => true")
+        assert.include(evidence.diff, "+    | event.consecutive >= 2 => true")
+        assert.deepStrictEqual(
+          evidence.trace.map((item) => item.state),
+          ["Ready", "Denied", "Ready", "Cooling"],
+        )
+        const args = { proposalId: evidence.proposalId }
+        const result = yield* call("apply_policy_patch", args)
+        assert.deepStrictEqual(result, {
+          version: "v2",
+          revision: 1,
+          origin: "project",
+        })
+        const [challenge] = challenges
+        assert.isDefined(challenge)
+        assert.notProperty(result, "token")
+        assert.deepStrictEqual(
+          { ...challenge, token: undefined },
+          { ...evidence, token: undefined },
+        )
+        assert.strictEqual((yield* call("validate_sc", {})).source, candidate)
+        assert.isTrue(yield* current.policy.trip(2))
+        const reused = yield* Effect.flip(call("apply_policy_patch", args))
+        assert.propertyVal(reused, "kind", "confirmation")
+      }).pipe(Effect.provide(StateClauseRuntime.layer)),
+    120_000,
+  )
+})
+
+// Isolate timing, failure and concurrency cases from the real compiler and
+// subprocess checks above. The toolkit still decodes and encodes every call.
+const fixture = Effect.fnUntraced(function* (
+  options: {
+    readonly confirm?: (
+      challenge: PolicyConfirmation,
+    ) => Effect.Effect<string | undefined, unknown>
+    readonly rejectSecondCheck?: boolean
+    readonly rejectWrite?: boolean
+  } = {},
+) {
+  let current: PolicySnapshot = { ...defaultSnapshot }
+  let writes = 0
+  let tests = 0
+  const recorded = {
+    ok: true,
+    machineName: "ToolPolicy",
+    trace: ["Ready", "Denied", "Ready", "Cooling"].map((state) => ({
+      state,
+      calls: [],
+    })),
+    diagnostics: [],
+  }
+  const runtime = StateClauseRuntime.of({
+    validate: () =>
+      Effect.succeed({
+        ok: true,
+        machineName: "ToolPolicy",
+        diagnostics: [],
+        warningCount: 0,
+        errorCount: 0,
+      }),
+    compile: () => Effect.succeed(defaultSnapshot.policy),
+    test: () =>
+      Effect.sync(() =>
+        ++tests === 2 && options.rejectSecondCheck
+          ? { ...recorded, ok: false }
+          : recorded,
+      ),
+    simulate: () => Effect.die("unexpected simulation"),
+    evaluate: () => Effect.die("unexpected evaluation"),
+  })
+  const store = PolicyStore.of({
+    current: Effect.sync(() => current),
+    replace: Effect.fnUntraced(function* (update) {
+      if (options.rejectWrite || update.expectedVersion !== current.version)
+        return yield* new PolicyError({ kind: "conflict", message: "conflict" })
+      writes++
+      current = { ...current, source: update.source, version: "v2" }
+      return current
+    }),
+  })
+  const call = yield* tools.pipe(
+    Effect.provide(
+      layer(options).pipe(
+        Layer.provide([
+          Layer.succeed(PolicyStore, store),
+          Layer.succeed(StateClauseRuntime, runtime),
+        ]),
+      ),
+    ),
+  )
+  const propose = call("propose_policy_patch", patch)
+  const apply = (proposalId: string) =>
+    call("apply_policy_patch", { proposalId })
+  return {
+    call,
+    propose,
+    apply,
+    writes: () => writes,
+    tests: () => tests,
+    change: (next: Partial<PolicySnapshot>) => {
+      Object.assign(current, next)
+    },
+  }
+})
+
+const approved = (request: PolicyConfirmation) =>
+  Effect.succeed(Redacted.value(request.token))
+
+describe("host confirmation", () => {
+  it.effect(
+    "declines stale or timed out prompts and burns interrupted challenges",
+    () =>
+      Effect.gen(function* () {
+        for (const outcome of ["stale", "expired", "interrupted"]) {
+          const started = yield* Deferred.make<void>()
+          const reply = yield* Deferred.make<void>()
+          const f = yield* fixture({
+            confirm: (challenge) =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(started, undefined)
+                yield* Deferred.await(reply)
+                return Redacted.value(challenge.token)
+              }),
+          })
+          const { proposalId } = yield* f.propose
+          const attempt = yield* Effect.forkChild(f.apply(proposalId))
+          yield* Deferred.await(started)
+          if (outcome === "interrupted") {
+            yield* Fiber.interrupt(attempt)
+          } else {
+            if (outcome === "stale") {
+              f.change({ version: "changed" })
+              yield* Deferred.succeed(reply, undefined)
+            } else {
+              yield* TestClock.adjust("5 minutes")
+            }
+            const failed = yield* Effect.flip(Fiber.join(attempt))
+            assert.propertyVal(
+              failed,
+              "kind",
+              outcome === "stale" ? "conflict" : "confirmation",
+            )
+          }
+          yield* Effect.flip(f.apply(proposalId))
+          assert.strictEqual(f.writes(), 0)
+        }
+      }),
+  )
+
+  it.effect(
+    "rejects stale, ambiguous, unchanged, malformed and caller-controlled patches",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture({ confirm: approved })
+        for (const input of [
+          { ...patch, version: "old" },
+          { ...patch, before: "" },
+          { ...patch, before: "event" },
+          { ...patch, before: "missing" },
+          { ...patch, after: patch.before },
+          { ...patch, after: "bad \ud800" },
+          { ...patch, steps: [] },
+          { ...patch, target: "user" },
+          { source: "anything" },
+        ]) {
+          yield* Effect.flip(f.call("propose_policy_patch", input))
+        }
+        assert.strictEqual(f.tests(), 0)
+        const proposal = yield* f.propose
+        for (const extra of [
+          { token: "yes" },
+          { source: "unreviewed" },
+          { confirmed: true },
+        ]) {
+          yield* Effect.flip(
+            f.call("apply_policy_patch", {
+              proposalId: proposal.proposalId,
+              ...extra,
+            }),
+          )
+        }
+        assert.strictEqual(f.writes(), 0)
+      }),
+  )
+
+  it.effect(
+    "requires a trusted host, masks callback failures and consumes each attempted challenge",
+    () =>
+      Effect.gen(function* () {
+        for (const options of [
+          {},
+          { confirm: () => Effect.undefined },
+          { confirm: () => Effect.succeed("yes") },
+          {
+            confirm: (challenge: PolicyConfirmation) =>
+              Effect.fail("private " + Redacted.value(challenge.token)),
+          },
+          { confirm: () => Effect.die("private") },
+        ]) {
+          const f = yield* fixture(options)
+          const { proposalId } = yield* f.propose
+          const error = yield* Effect.flip(f.apply(proposalId))
+          assert.propertyVal(error, "kind", "confirmation")
+          assert.notInclude(error.message, "private")
+          yield* Effect.flip(f.apply(proposalId))
+          assert.strictEqual(f.writes(), 0)
+        }
+      }),
+  )
+
+  it.effect(
+    "expires proposals, rejects a previous token and isolates each host session",
+    () =>
+      Effect.gen(function* () {
+        let previous: string | undefined
+        const f = yield* fixture({
+          confirm: (challenge) => {
+            const answer = previous
+            previous = Redacted.value(challenge.token)
+            return Effect.succeed(answer)
+          },
+        })
+        const old = yield* f.propose
+        yield* TestClock.adjust("5 minutes")
+        yield* Effect.flip(f.apply(old.proposalId))
+        assert.isUndefined(previous)
+        const first = yield* f.propose
+        yield* Effect.flip(f.apply(first.proposalId))
+        const token = previous
+        assert.isDefined(token)
+        const next = yield* f.propose
+        const other = yield* fixture({ confirm: approved })
+        yield* Effect.flip(other.apply(next.proposalId))
+        yield* Effect.flip(f.apply(next.proposalId))
+        assert.notEqual(previous, token)
+        assert.strictEqual(f.writes(), 0)
+        assert.strictEqual(other.writes(), 0)
+      }),
+  )
+
+  it.effect(
+    "refuses a changed snapshot, a failed recheck and a lost final compare-and-swap",
+    () =>
+      Effect.gen(function* () {
+        for (const change of [
+          { version: "v2" },
+          { revision: 1 },
+          { source: "changed" },
+          { origin: "user" },
+        ] as const) {
+          const f = yield* fixture({ confirm: approved })
+          const { proposalId } = yield* f.propose
+          f.change(change)
+          assert.propertyVal(
+            yield* Effect.flip(f.apply(proposalId)),
+            "kind",
+            "conflict",
+          )
+          assert.strictEqual(f.writes(), 0)
+        }
+        for (const [options, kind] of [
+          [{ rejectSecondCheck: true }, "unsafe"],
+          [{ rejectWrite: true }, "conflict"],
+        ] as const) {
+          const f = yield* fixture({ ...options, confirm: approved })
+          const { proposalId } = yield* f.propose
+          assert.propertyVal(
+            yield* Effect.flip(f.apply(proposalId)),
+            "kind",
+            kind,
+          )
+          assert.strictEqual(f.tests(), 2)
+          assert.strictEqual(f.writes(), 0)
+        }
+      }),
+  )
+
+  it.effect(
+    "escapes the diff, replaces literally and permits only one concurrent apply",
+    () =>
+      Effect.gen(function* () {
+        let confirmations = 0
+        const f = yield* fixture({
+          confirm: (challenge) => {
+            confirmations++
+            assert.include(challenge.diff, "\\u001b[2J")
+            assert.include(challenge.diff, "\\u202e")
+            assert.notInclude(challenge.diff, "\u001b")
+            return approved(challenge)
+          },
+        })
+        const replaced = yield* f.propose
+        const after = patch.after + " // $& \u001b[2J\u202e"
+        const proposal = yield* f.call("propose_policy_patch", {
+          ...patch,
+          after,
+        })
+        yield* Effect.flip(f.apply(replaced.proposalId))
+        const apply = Effect.result(f.apply(proposal.proposalId))
+        const results = yield* Effect.all([apply, apply], { concurrency: 2 })
+        assert.strictEqual(results.filter(Result.isSuccess).length, 1)
+        assert.strictEqual(confirmations, 1)
+        assert.strictEqual(f.writes(), 1)
+        assert.include((yield* f.call("validate_sc", {})).source, after)
+      }),
+  )
+})
