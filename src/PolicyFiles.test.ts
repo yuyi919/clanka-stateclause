@@ -7,11 +7,12 @@ import * as FileSystem from "effect/FileSystem"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as Layer from "effect/Layer"
 import * as Stream from "effect/Stream"
-import { dirname, join } from "node:path"
+import { dirname, join, sep } from "node:path"
 import * as AgentExecutor from "./AgentExecutor.ts"
 import { agentTasksUnavailable } from "./AgentTools.ts"
 import * as DynamicPolicy from "./PolicyStore.ts"
 import { ToolGuardrail } from "./ToolGuardrail.ts"
+import { targetsPolicy } from "./stateclause/PolicyFiles.ts"
 import {
   type AuditEvent,
   AuditSink,
@@ -50,6 +51,57 @@ const fixture = Effect.gen(function* () {
 })
 
 describe("reserved policy files", () => {
+  it.live("reserves the entry, target and parents of redirected policies", () =>
+    Effect.gen(function* () {
+      const { fs, directory, project, user } = yield* fixture
+      const paths = { project, user }
+      const elsewhere = yield* fs.makeTempDirectoryScoped()
+      const actual = join(elsewhere, "active")
+      yield* fs.rename(project, actual)
+      yield* fs.symlink(actual, project)
+      const alias = join(elsewhere, "project-link")
+      yield* fs.symlink(directory, alias)
+      assert.isTrue(
+        yield* targetsPolicy(paths, "renameFile", {
+          from: join(alias, ".clanka"),
+          to: join(directory, "other"),
+        }),
+      )
+      assert.isTrue(
+        yield* targetsPolicy(paths, "renameFile", {
+          from: join(directory, "other"),
+          to: join(alias, ".clanka"),
+        }),
+      )
+      assert.isTrue(yield* targetsPolicy(paths, "removeFile", actual))
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
+  it.live("resolves dangling link components in filesystem order", () =>
+    Effect.gen(function* () {
+      const { fs, directory, project, user } = yield* fixture
+      const elsewhere = yield* fs.makeTempDirectoryScoped()
+      yield* fs.remove(project)
+      yield* fs.makeDirectory(join(directory, "nested"))
+      const parentLink = join(elsewhere, "alias")
+      yield* fs.symlink(join(directory, "nested"), parentLink)
+      const link = join(elsewhere, "missing")
+      // Keep the literal '..' in the stored link. Its parent is determined
+      // by the filesystem after following the preceding directory link.
+      yield* fs.symlink(
+        [parentLink, "..", ".clanka", "policy.sc"].join(sep),
+        link,
+      )
+      assert.isTrue(
+        yield* targetsPolicy({ project, user }, "writeFile", {
+          path: link,
+          content: "ignored",
+        }),
+      )
+      assert.isFalse(yield* fs.exists(project))
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
   it.live(
     "guards missing targets, the real destination of a policy symlink, and aliases swapped during approval",
     () =>

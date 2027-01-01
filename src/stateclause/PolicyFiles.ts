@@ -4,7 +4,7 @@ import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import * as fs from "node:fs/promises"
 import { homedir } from "node:os"
-import { basename, dirname, join, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
 import { parsePatch } from "../ApplyPatch.ts"
 import type { PolicyPaths } from "./Policy.ts"
 
@@ -72,7 +72,13 @@ async function canonical(path: string, links = 0): Promise<string> {
     return undefined
   })
   if (info?.isSymbolicLink()) {
-    return canonical(resolve(dirname(path), await fs.readlink(path)), links + 1)
+    // A raw link can contain "directory-link/../file". Resolve the linked
+    // directory before interpreting "..", even when file is still absent.
+    const link = await fs.readlink(path)
+    return canonical(
+      isAbsolute(link) ? link : dirname(path) + sep + link,
+      links + 1,
+    )
   }
   return join(await canonical(dirname(path), links), basename(path))
 }
@@ -94,7 +100,8 @@ function overlaps(path: string, file: string) {
     target === reserved ||
     reserved.startsWith(target + sep) ||
     target.startsWith(reserved + sep) ||
-    target.startsWith(reserved + ".lock") ||
+    target === reserved + ".lock" ||
+    target.startsWith(reserved + ".lock" + sep) ||
     (target.startsWith(reserved + ".") && target.endsWith(".tmp")) ||
     (process.platform === "win32" && target.startsWith(reserved + ":"))
   )
@@ -114,10 +121,20 @@ async function reserved(targets: ReadonlyArray<string>, paths: PolicyPaths) {
   if (targets.some((path) => files.some((file) => overlaps(path, file))))
     return true
   const real = await Promise.all(files.map((file) => canonical(file)))
+  // Keep both directory entries and their referents. A rename can displace
+  // a policy link or its parent without ever touching the linked contents.
+  const entries = await Promise.all(
+    files.map(async (file, i) =>
+      file === real[i]
+        ? file
+        : join(await canonical(dirname(file)), basename(file)),
+    ),
+  )
+  const protectedPaths = [...files, ...entries, ...real]
   const matches = await Promise.all(
     targets.map(async (target) => {
       const path = await canonical(target)
-      if (real.some((file) => overlaps(path, file))) return true
+      if (protectedPaths.some((file) => overlaps(path, file))) return true
       // A second hard link has a different realpath but shares file contents.
       const info = await identity(path)
       if (!info?.isFile() || info.nlink < 2n) return false
