@@ -129,6 +129,8 @@ const compile = (source: string) =>
     }
     const [machine] = outline.machines
     if (
+      outline.machines.length !== 1 ||
+      machine?.name !== "ToolPolicy" ||
       !machine?.contracts ||
       outline.services?.length ||
       machine.initial !== "Ready" ||

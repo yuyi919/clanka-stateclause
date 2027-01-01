@@ -149,8 +149,6 @@ describe("reserved policy files", () => {
         yield* fs.remove(project)
         yield* fs.symlink(project, link)
         yield* fs.writeFileString(actual, "original")
-        yield* fs.remove(user)
-        yield* fs.symlink(actual, user)
         let approvals = 0
         const approve = () =>
           Effect.gen(function* () {
@@ -160,6 +158,10 @@ describe("reserved policy files", () => {
           })
         yield* Effect.gen(function* () {
           const executor = yield* AgentExecutor.AgentExecutor
+          // Start with a verified user policy so strict mode reaches the
+          // approval callback even after the user file becomes unsafe.
+          yield* fs.remove(user)
+          yield* fs.symlink(actual, user)
           for (const path of [link, actual, ordinary]) {
             const result = yield* Effect.exit(
               executor.executeUnsafe({

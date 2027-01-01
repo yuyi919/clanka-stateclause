@@ -109,6 +109,118 @@ const patch = {
 
 describe("mandatory policy checks", () => {
   it.live(
+    "uses only reachable request literals and refuses excess coverage before replay",
+    () =>
+      Effect.gen(function* () {
+        const runtime = yield* StateClauseRuntime
+        let replays = 0
+        const names = new Set<string>()
+        const checked = StateClauseRuntime.of({
+          ...runtime,
+          test: (scenario) => {
+            replays++
+            for (const { event } of scenario.steps) {
+              if (
+                typeof event === "object" &&
+                event !== null &&
+                "tool" in event &&
+                typeof event.tool === "string"
+              )
+                names.add(event.tool)
+            }
+            return runtime.test(scenario)
+          },
+        })
+        const call = yield* tools.pipe(
+          Effect.provide(
+            layer().pipe(
+              Layer.provide([
+                PolicyStore.defaults,
+                Layer.succeed(StateClauseRuntime, checked),
+              ]),
+            ),
+          ),
+        )
+        const source = defaultSnapshot.source
+          .replace(
+            "ruleset route",
+            'facts { label = "queue" }\n  predicate known(name: string) { name == "sc\\u0061n" }\n  ruleset route',
+          )
+          .replace(
+            '| _ => "deny"',
+            '| known(event.tool) or event.tool == facts.label => "deny"\n    | _ => "deny"',
+          )
+          .replace("state Ready {", 'state Ready { tags "display-only"')
+        assert.isTrue((yield* call("test_sc", { source })).ok)
+        assert.isTrue(names.has("queue"))
+        // Use the actual Langium value at this compiler pin.
+        assert.isTrue(names.has("scu0061n"))
+        assert.isFalse(names.has("display-only"))
+        assert.strictEqual(replays, 1)
+        const extra = Array.from(
+          { length: 90 },
+          (_, i) => '| event.tool == "tool' + i + '" => "deny"',
+        ).join("\n")
+        const oversized = defaultSnapshot.source.replace(
+          '| _ => "deny"',
+          extra + '\n    | _ => "deny"',
+        )
+        const error = yield* Effect.flip(call("test_sc", { source: oversized }))
+        assert.propertyVal(error, "kind", "unsafe")
+        assert.strictEqual(replays, 1)
+      }).pipe(Effect.provide(StateClauseRuntime.layer)),
+    30_000,
+  )
+
+  it.live(
+    "bounds source replays and keeps completed decision pairs on a work limit",
+    () =>
+      Effect.gen(function* () {
+        const runtime = yield* StateClauseRuntime
+        const checked: Array<string> = []
+        const limited = StateClauseRuntime.of({
+          ...runtime,
+          test: ({ initial, steps }) => {
+            const pairs = steps.slice(0, 4)
+            for (const step of pairs.filter((_, index) => index % 2 === 0))
+              checked.push(JSON.stringify(step.event))
+            const trace = observations([
+              initial,
+              ...pairs.map((step) => step.expected),
+            ])
+            return Effect.succeed({
+              machineName: "ToolPolicy",
+              ok: false,
+              error: {
+                code: "step-limit",
+                message: "work limit",
+                step: trace.length,
+              },
+              diagnostics: [],
+              trace,
+            })
+          },
+        })
+        const call = yield* tools.pipe(
+          Effect.provide(
+            layer().pipe(
+              Layer.provide([
+                PolicyStore.defaults,
+                Layer.succeed(StateClauseRuntime, limited),
+              ]),
+            ),
+          ),
+        )
+        const failure = yield* Effect.flip(call("test_sc", {}))
+        assert.propertyVal(failure, "kind", "unsafe")
+        assert.match(failure.message, /budget/)
+        assert.lengthOf(checked, 12)
+        assert.strictEqual(new Set(checked).size, checked.length)
+      }).pipe(Effect.provide(StateClauseRuntime.layer)),
+    30_000,
+  )
+
+  it.live(
     "rejects invalid and incompatible sources before issuing an ID",
     () =>
       Effect.gen(function* () {
@@ -144,6 +256,12 @@ describe("mandatory policy checks", () => {
       /route/,
     ],
     ["delaying the breaker", ">= 3", ">= 4", /test_sc/],
+    [
+      "unverifiable numeric intermediates",
+      ">= 3",
+      ">= 3 and (9007199254740991 + 1) > 0",
+      /trip/,
+    ],
     [
       "a machine that fakes denial",
       defaultSnapshot.source,
@@ -355,6 +473,7 @@ const fixture = Effect.fnUntraced(function* (
     ) => Effect.Effect<string | undefined, unknown>
     readonly rejectSecondCheck?: boolean
     readonly rejectWrite?: boolean
+    readonly onFirstTest?: Effect.Effect<void>
   } = {},
 ) {
   let current: PolicySnapshot = { ...defaultSnapshot }
@@ -376,7 +495,13 @@ const fixture = Effect.fnUntraced(function* (
         machineName: "ToolPolicy",
         trace: observations([initial, ...steps.map((step) => step.expected)]),
         diagnostics: [],
-      })),
+      })).pipe(
+        Effect.tap(() =>
+          tests === 1 && options.onFirstTest
+            ? options.onFirstTest
+            : Effect.void,
+        ),
+      ),
     simulate: () => Effect.die("unexpected simulation"),
     evaluate: () => Effect.die("unexpected evaluation"),
   })
@@ -419,6 +544,30 @@ const approved = (request: PolicyConfirmation) =>
   Effect.succeed(Redacted.value(request.token))
 
 describe("host confirmation", () => {
+  it.effect(
+    "makes an invalid override visible and refuses to review or commit the fallback",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture({
+          confirm: () => Effect.die("unexpected prompt"),
+        })
+        const pending = yield* f.propose
+        f.change({ issues: ["bad override"], unavailable: "project" })
+        const checked = yield* f.call("validate_sc", {})
+        assert.isFalse(checked.active)
+        assert.propertyVal(checked, "unavailable", "project")
+        for (const error of [
+          yield* Effect.flip(f.propose),
+          yield* Effect.flip(f.apply(pending.proposalId)),
+        ]) {
+          assert.propertyVal(error, "kind", "conflict")
+          assert.match(error.message, /repair/i)
+        }
+        assert.strictEqual(f.writes(), 0)
+        assert.strictEqual(f.tests(), 1)
+      }),
+  )
+
   it.effect(
     "declines stale or timed out prompts and burns interrupted challenges",
     () =>
@@ -503,6 +652,11 @@ describe("host confirmation", () => {
           {},
           { confirm: () => Effect.undefined },
           { confirm: () => Effect.succeed("yes") },
+          {
+            confirm: () => {
+              throw new Error("private")
+            },
+          },
           {
             confirm: (challenge: PolicyConfirmation) =>
               Effect.fail("private " + Redacted.value(challenge.token)),
@@ -620,6 +774,31 @@ describe("host confirmation", () => {
 })
 
 describe("patch tool schema and in-flight confirmation isolation", () => {
+  it.effect(
+    "refuses an overlapping proposal without replacing the one being checked",
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const f = yield* fixture({
+          confirm: approved,
+          onFirstTest: Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+          ),
+        })
+        const first = yield* Effect.forkChild(f.propose)
+        yield* Deferred.await(started)
+        const second = yield* Effect.result(f.propose)
+        yield* Deferred.succeed(release, undefined)
+        const proposal = yield* Fiber.join(first)
+        assert.isTrue(Result.isFailure(second))
+        if (Result.isFailure(second))
+          assert.propertyVal(second.failure, "kind", "conflict")
+        yield* f.apply(proposal.proposalId)
+        assert.strictEqual(f.writes(), 1)
+      }),
+  )
+
   it("exposes required fields and additionalProperties: false via Tool.getJsonSchema", () => {
     const proposeSchema = Tool.getJsonSchema(
       PolicyEvolutionTools.tools.propose_policy_patch,

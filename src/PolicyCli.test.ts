@@ -59,6 +59,7 @@ describe("clanka policy", () => {
         const status = yield* run("status")
         assert.strictEqual(status.code, 0, status.stderr)
         assert.include(status.stdout, '"origin":"user"')
+        assert.include(status.stdout, '"unavailable":"project"')
         assert.include(status.stdout, "project [invalid]")
         const validate = yield* run("validate")
         assert.strictEqual(validate.code, 1)

@@ -1,6 +1,15 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
-import { defaultSnapshot, type PolicyRequest, PolicyStore } from "./Policy.ts"
+import {
+  defaultSnapshot,
+  machinePolicy,
+  type PolicyRequest,
+  PolicyStore,
+} from "./Policy.ts"
+import {
+  implementToolPolicy,
+  rulesToolPolicy,
+} from "./generated/tool-policy.machine.ts"
 import { maxSourceLength, StateClauseRuntime } from "./StateClauseRuntime.ts"
 
 const { source } = defaultSnapshot
@@ -12,6 +21,55 @@ const request: PolicyRequest = {
 }
 
 describe("StateClauseRuntime", () => {
+  it.effect(
+    "checks all request origins and the third failure before publication",
+    () =>
+      Effect.gen(function* () {
+        const runtime = yield* StateClauseRuntime
+        for (const candidate of [
+          source.replace(">= 3", ">= 4"),
+          ...["builtin", "custom", "mcp"].map((origin) =>
+            source.replace(
+              '| _ => "deny"',
+              '| event.origin == "' +
+                origin +
+                '" => "approval"\n    | _ => "deny"',
+            ),
+          ),
+        ]) {
+          assert.strictEqual(
+            (yield* Effect.flip(runtime.compile(candidate))).kind,
+            "unsafe",
+          )
+        }
+      }).pipe(Effect.provide(StateClauseRuntime.layer)),
+    30_000,
+  )
+
+  it.effect(
+    "reports a failed audit evaluation without disclosing its error",
+    () =>
+      Effect.gen(function* () {
+        const policy = machinePolicy(implementToolPolicy({}), (event) => {
+          if (event.tool === "fixture") throw new Error("private data")
+          return rulesToolPolicy.evalRule_routeWithTrace({ context: {}, event })
+        })
+        const failed = yield* Effect.flip(
+          policy.route({ ...request, tool: "fixture" }),
+        )
+        assert.strictEqual(failed.kind, "evaluation")
+        assert.notInclude(failed.message, "private data")
+        assert.throws(
+          () =>
+            machinePolicy(implementToolPolicy({}), () => ({
+              value: "unknown",
+              matchedArms: [],
+            })),
+          /ToolPolicy/,
+        )
+      }),
+  )
+
   it.live(
     "uses the live state's verdict and breaker, including graph-only edits",
     () =>

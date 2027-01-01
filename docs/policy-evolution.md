@@ -5,9 +5,9 @@ model flags. Ask for a proposal and specify whether you want to request
 activation. The command opens a fresh Agent with separate history and one
 pending proposal slot. It omits general file, process, network, MCP and
 delegation tools. `taskComplete` ends the task and `readSkill` reads only
-preloaded project skills. The host skips redirected skills and supplies a
-bundled [stateclause-policy](../.agents/skills/stateclause-policy/SKILL.md)
-skill when the project has none.
+preloaded skills. The host always supplies its bundled
+[stateclause-policy](../.agents/skills/stateclause-policy/SKILL.md) skill.
+It skips project copies with that name and redirected skills.
 
 The host displays the checked diff, base version, trace and one-time code
 directly on the controlling terminal. Confirm using the masked prompt
@@ -32,6 +32,10 @@ for read-only review.
 | `test_sc`              | `{}` or `{source}`         | Built-in safety checks on the active or supplied source. For a custom test also supply `initial` and `steps` with `expected` observations.                               |
 | `propose_policy_patch` | `{version, before, after}` | One unique literal replacement. Returns a pending proposal ID, expiration time, review diff and verified trace.                                                          |
 | `apply_policy_patch`   | `{proposalId}`             | Requests a separate host confirmation. Success returns the new version, origin and revision.                                                                             |
+
+If a higher-priority file has no verified policy, `validate_sc({})` returns
+the fallback source for inspection with `active: false` and its blocking
+origin in `unavailable`. Repair the file before proposing a change.
 
 Simulation and custom assertions accept the offline compiler's optional
 `machine`, `input`, `guards`, `delays`, `actors` and `traceRules` data. Use at most 256
@@ -95,10 +99,13 @@ threshold of two trips sooner than the default of three.
 
 ## Host responsibilities
 
-A proposal belongs to one handler instance. Each accepted proposal replaces
-its pending predecessor and expires after five minutes. The first matching
-apply attempt consumes it, including cancellation, a wrong answer and
-failure. Re-read the active source and start a fresh review after a conflict.
+A proposal belongs to one handler instance. A second proposal submitted
+while verification is running returns a conflict. Each accepted proposal
+replaces its pending predecessor and expires after five minutes. The first
+matching apply attempt consumes it, including cancellation, a wrong answer
+and callback failure. A later proposal cannot replace one already taken for
+confirmation. The first committed write invalidates other proposals based on
+that version. Resolve any discovery issues and start a fresh review after a conflict.
 
 The host's `confirm` callback receives a `PolicyConfirmation`. Display the
 version, current origin, diff and trace from that object on a trusted
@@ -114,15 +121,24 @@ Before issuing a proposal and again after confirmation the host validates
 and compiles the exact draft. In-process tests observe both the state and
 the actual `route` or `trip` rule value. Each probe includes a reset and a
 check through the live dispatch adapter. The short review trace shows the
-first two decisions. Large suites run in batches and retry a smaller batch
-at the same position on an aggregate compiler step limit.
+first two decisions. Verification allows up to 256 decisions and six
+in-process replays, each with at most 128 decision/reset pairs. If a batch
+reaches the compiler work limit, the host checks the complete pairs and
+continues from the first unverified decision. Insufficient progress or any
+budget overrun rejects the proposal.
 
-High-risk probes cover each origin, built-ins, policy string literals and
-an absent name. The host also partitions failure counts from three onward
-using the parsed `trip` rules and transition guards. It samples comparison
-boundaries and intervening integer intervals, rejecting expressions it
-cannot partition. These tests complement the host's hard limits on
-high-risk dispatch and failure streaks.
+High-risk probes cover each origin, built-ins, an absent name and strings
+from the parsed `route` arms, `REQUEST` transitions and their dependencies.
+The compiler's literal values determine the probes. Comments add no probes.
+The host partitions failure counts from three onward using the parsed
+`trip` rules and transition guards. It samples comparison boundaries and
+the integer intervals between them. Each intermediate arithmetic result
+must be an exact integer within JavaScript's safe range for every
+nonnegative safe failure count. Prefer direct comparisons such as
+`event.consecutive >= 2`. The analysis reuses shared facts and predicates
+and rejects unprovable expressions, more than 4,096 visits or a failure
+expression depth above 128. The host independently enforces high-risk
+dispatch and failure limits.
 
 The active source, version, origin and revision must still match. Only
 `PolicyStore.replace({source, expectedVersion})` can commit the checked

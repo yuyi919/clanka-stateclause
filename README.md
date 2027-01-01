@@ -32,9 +32,12 @@ under the home directory.
 
 ## Tool policy and review
 
-CLI and ACP sessions start in **strict** mode. A session loads the first
-usable policy from `.clanka/policy.sc` in its project, then
+CLI and ACP sessions start in **strict** mode. A session checks
+`.clanka/policy.sc` in its project, then
 `~/.config/clanka/policy.sc`, then the [bundled default](policies/default.sc).
+Missing files are skipped. If a file fails validation on first load, strict
+mode blocks tools until you repair or remove it. Check `clanka policy status`.
+A broken edit during a session keeps that file's last verified policy.
 The same guard covers the local executor, worker scripts and MCP calls.
 
 | Mode     | Effect                                                                                                       |

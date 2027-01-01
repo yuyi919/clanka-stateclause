@@ -1,473 +1,374 @@
-import { createStatechartServices } from "@stateclause/compiler"
+import {
+  createStatechartServices,
+  type FactDecl,
+  type Guard,
+  type Literal,
+  type Machine,
+  type Model,
+  type Pattern,
+  type PredicateDecl,
+  type RuleExpr,
+  type ValueExpr,
+} from "@stateclause/compiler"
+import * as Predicate from "effect/Predicate"
+import { maxSourceLength } from "./StateClauseRuntime.ts"
 
-interface AstNode {
-  readonly $type?: string
-  readonly [key: string]: unknown
+const unavailable = (): never => {
+  throw new Error("Read-only in-memory StateClause parser")
 }
-
-interface Affine {
-  readonly kind: "affine"
-  readonly a: number
-  readonly b: number
-}
-
-interface NonNumeric {
-  readonly kind: "non-numeric"
-}
-
-type ValueShape = Affine | NonNumeric
 
 const memoryFileSystem = {
   fileSystemProvider: () => ({
     exists: async () => false,
     existsSync: () => false,
-    readFile: async () => {
-      throw new Error("Read-only in-memory StateClause parser")
-    },
-    readFileSync: () => {
-      throw new Error("Read-only in-memory StateClause parser")
-    },
+    readFile: unavailable,
+    readFileSync: unavailable,
+    readBinary: unavailable,
+    readBinarySync: unavailable,
     readDirectory: async () => [],
     readDirectorySync: () => [],
-    stat: async () => {
-      throw new Error("Read-only in-memory StateClause parser")
-    },
-    statSync: () => {
-      throw new Error("Read-only in-memory StateClause parser")
-    },
+    stat: unavailable,
+    statSync: unavailable,
   }),
 }
 
-let cachedParser:
+let parser:
   | ReturnType<
       typeof createStatechartServices
     >["Statechart"]["parser"]["LangiumParser"]
   | undefined
 
-function getParser() {
-  if (!cachedParser) {
-    cachedParser = createStatechartServices(memoryFileSystem as never)
-      .Statechart.parser.LangiumParser
-  }
-  return cachedParser
-}
+type Affine = { readonly a: number; readonly b: number }
+type Shape = Affine | "other" | "event"
+type Locals = ReadonlyMap<string, Shape>
+const empty: Locals = new Map()
+const count: Affine = { a: 1, b: 0 }
 
-const isNode = (value: unknown): value is AstNode =>
-  typeof value === "object" && value !== null
+const unprovable = Symbol("unprovable")
 
-function unwrapRule(expr: AstNode): AstNode {
-  let current = expr
-  while (
-    current.$type === "RuleCompareOrMatch" &&
-    !current.compOp &&
-    !current.isMatch &&
-    isNode(current.subject) &&
-    current.subject.$type === "Group" &&
-    isNode(current.subject.nested)
-  ) {
-    current = current.subject.nested
-  }
-  return current
-}
-
-function groupValue(group: AstNode): AstNode | undefined {
-  if (!isNode(group.nested)) return undefined
-  const expr = unwrapRule(group.nested)
+// Keep each intermediate exact, including terms that later cancel out.
+// A linear function takes its extrema at the two endpoints. Checking zero
+// and MAX_SAFE_INTEGER covers the host's entire nonnegative count domain.
+function affine(a: number, b: number): Affine {
   if (
-    expr.$type === "RuleCompareOrMatch" &&
-    !expr.compOp &&
-    !expr.isMatch &&
-    isNode(expr.subject)
-  ) {
-    return expr.subject
-  }
-  return undefined
+    !Number.isSafeInteger(a) ||
+    !Number.isSafeInteger(b) ||
+    !Number.isSafeInteger(a * Number.MAX_SAFE_INTEGER + b)
+  )
+    throw unprovable
+  return { a, b }
 }
 
-function numberLiteral(node: unknown): number | undefined {
-  if (!isNode(node) || node.$type !== "NumberLiteral") return undefined
-  if (typeof node.value !== "number" || !Number.isFinite(node.value))
-    return undefined
-  return node.negative ? -node.value : node.value
-}
-
-interface Env {
-  readonly facts: ReadonlyMap<string, AstNode>
-  readonly predicates: ReadonlyMap<string, AstNode>
-  readonly boundaries: Array<number>
-  readonly visiting: Set<string>
-}
-
-function recordBoundary(env: Env, value: number): boolean {
-  if (!Number.isFinite(value)) return false
-  env.boundaries.push(value)
-  return true
-}
-
-function analyzeValue(
-  node: unknown,
-  locals: ReadonlyMap<string, ValueShape>,
-  env: Env,
-): ValueShape | undefined {
-  if (!isNode(node)) return undefined
-  switch (node.$type) {
-    case "LiteralValue": {
-      const lit = node.value
-      if (isNode(lit) && lit.$type === "NumberLiteral") {
-        const value = numberLiteral(lit)
-        return value === undefined
-          ? undefined
-          : { kind: "affine", a: 0, b: value }
-      }
-      return { kind: "non-numeric" }
-    }
-    case "NullValue":
-      return { kind: "non-numeric" }
-    case "Negated": {
-      const inner = analyzeValue(node.operand, locals, env)
-      if (!inner || inner.kind !== "affine") return undefined
-      return { kind: "affine", a: -inner.a, b: -inner.b }
-    }
-    case "Group": {
-      const inner = groupValue(node)
-      if (inner) return analyzeValue(inner, locals, env)
-      return isNode(node.nested) && analyzeRule(node.nested, locals, env)
-        ? { kind: "non-numeric" }
-        : undefined
-    }
-    case "Arithmetic": {
-      const left = analyzeValue(node.left, locals, env)
-      const right = analyzeValue(node.right, locals, env)
-      if (!left || !right || left.kind !== "affine" || right.kind !== "affine")
-        return undefined
-      switch (node.op) {
-        case "+":
-          return { kind: "affine", a: left.a + right.a, b: left.b + right.b }
-        case "-":
-          return { kind: "affine", a: left.a - right.a, b: left.b - right.b }
-        case "*":
-          if (left.a === 0)
-            return {
-              kind: "affine",
-              a: right.a * left.b,
-              b: right.b * left.b,
-            }
-          if (right.a === 0)
-            return {
-              kind: "affine",
-              a: left.a * right.b,
-              b: left.b * right.b,
-            }
-          // Non-linear in event.consecutive: fail closed.
-          return undefined
-        case "/":
-          if (right.a === 0 && right.b !== 0)
-            return {
-              kind: "affine",
-              a: left.a / right.b,
-              b: left.b / right.b,
-            }
-          // Variable divisor or division by zero: fail closed.
-          return undefined
-        default:
-          return undefined
-      }
-    }
-    case "PureGuardCall":
-    case "CallOrPathValue": {
-      const path = typeof node.path === "string" ? node.path : ""
-      if (node.isCall || node.$type === "PureGuardCall") {
-        const pred = env.predicates.get(path)
-        if (!pred || !isNode(pred.body)) return undefined
-        const key = `pred:${path}`
-        if (env.visiting.has(key)) return undefined
-        const rawArgs = Array.isArray(node.args) ? node.args : []
-        const rawParams = Array.isArray(pred.params) ? pred.params : []
-        if (rawArgs.length !== rawParams.length) return undefined
-        const nextLocals = new Map<string, ValueShape>()
-        for (let i = 0; i < rawParams.length; i++) {
-          const param = rawParams[i]
-          if (!isNode(param) || typeof param.name !== "string") return undefined
-          const arg = analyzeValue(rawArgs[i], locals, env)
-          if (!arg) return undefined
-          nextLocals.set(param.name, arg)
-        }
-        env.visiting.add(key)
-        const ok = analyzeRule(pred.body, nextLocals, env)
-        env.visiting.delete(key)
-        return ok ? { kind: "non-numeric" } : undefined
-      }
-      if (locals.has(path)) return locals.get(path)
-      if (path === "event.consecutive") return { kind: "affine", a: 1, b: 0 }
-      if (path === "event.type") return { kind: "non-numeric" }
-      if (path.startsWith("facts.")) {
-        const factName = path.slice("facts.".length)
-        const fact = env.facts.get(factName)
-        if (!fact || !isNode(fact.expr)) return undefined
-        const key = `fact:${factName}`
-        if (env.visiting.has(key)) return undefined
-        env.visiting.add(key)
-        const expr = unwrapRule(fact.expr)
-        let result: ValueShape | undefined
-        if (
-          expr.$type === "RuleCompareOrMatch" &&
-          !expr.compOp &&
-          !expr.isMatch &&
-          isNode(expr.subject)
-        ) {
-          result = analyzeValue(expr.subject, new Map(), env)
-        } else if (analyzeRule(expr, new Map(), env)) {
-          result = { kind: "non-numeric" }
-        }
-        env.visiting.delete(key)
-        return result
-      }
-      return undefined
-    }
-    default:
-      return undefined
-  }
-}
-
-function analyzePattern(
-  pattern: unknown,
-  subject: ValueShape | "event",
-  locals: Map<string, ValueShape>,
-  env: Env,
-): boolean {
-  if (!isNode(pattern)) return false
-  switch (pattern.$type) {
-    case "WildcardPattern":
-      return true
-    case "LiteralPattern": {
-      if (pattern.isNull) return true
-      const value = numberLiteral(pattern.value)
-      if (value === undefined) return true
-      if (subject !== "event" && subject.kind === "affine") {
-        if (subject.a !== 0) {
-          return recordBoundary(env, (value - subject.b) / subject.a)
-        }
-      }
-      return true
-    }
-    case "RecordPattern": {
-      if (subject !== "event") return false
-      const fields = Array.isArray(pattern.fields) ? pattern.fields : []
-      for (const field of fields) {
-        if (!isNode(field) || typeof field.name !== "string") return false
-        const fieldSubject: ValueShape =
-          field.name === "consecutive"
-            ? { kind: "affine", a: 1, b: 0 }
-            : { kind: "non-numeric" }
-        if (field.pattern) {
-          if (!analyzePattern(field.pattern, fieldSubject, locals, env))
-            return false
-        } else {
-          locals.set(field.name, fieldSubject)
-        }
-      }
-      return true
-    }
-    case "ConstructorPattern": {
-      const path = typeof pattern.path === "string" ? pattern.path : ""
-      const args = Array.isArray(pattern.args) ? pattern.args : []
-      // Bare identifier in pattern position binds the subject value.
+function arithmetic(op: string, left: Shape, right: Shape): Affine {
+  if (typeof left !== "object" || typeof right !== "object") throw unprovable
+  switch (op) {
+    case "+":
+      return affine(left.a + right.a, left.b + right.b)
+    case "-":
+      return affine(left.a - right.a, left.b - right.b)
+    case "*":
+      if (left.a === 0) return affine(right.a * left.b, right.b * left.b)
+      if (right.a === 0) return affine(left.a * right.b, left.b * right.b)
+      break
+    case "/":
       if (
-        path &&
-        !path.includes(".") &&
-        args.length === 0 &&
-        subject !== "event"
-      ) {
-        locals.set(path, subject)
-        return true
-      }
-      return args.length === 0
-    }
-    default:
-      return false
-  }
-}
-
-function analyzeRule(
-  node: unknown,
-  locals: ReadonlyMap<string, ValueShape>,
-  env: Env,
-): boolean {
-  if (!isNode(node)) return false
-  const expr = unwrapRule(node)
-  switch (expr.$type) {
-    case "RulesetGuard":
-      // The public contract admits only trip on FAILURE. Its arms are
-      // partitioned separately, including all their facts and predicates.
-      return isNode(expr.ruleset) && expr.ruleset.$refText === "trip"
-    case "GuardBinaryExpr":
-    case "RuleBinaryExpr":
-      return (
-        analyzeRule(expr.left, locals, env) &&
-        analyzeRule(expr.right, locals, env)
+        right.a === 0 &&
+        right.b !== 0 &&
+        left.a % right.b === 0 &&
+        left.b % right.b === 0
       )
-    case "GuardGroup":
-    case "GuardUnaryNot":
-    case "RuleUnaryNot":
-      return analyzeRule(expr.operand, locals, env)
-    case "RuleCompareOrMatch": {
-      if (expr.isMatch) {
-        const subject: ValueShape | "event" | undefined =
-          isNode(expr.subject) &&
-          expr.subject.$type === "CallOrPathValue" &&
-          !expr.subject.isCall &&
-          expr.subject.path === "event"
-            ? "event"
-            : analyzeValue(expr.subject, locals, env)
-        if (!subject) return false
-        const nextLocals = new Map(locals)
-        if (!analyzePattern(expr.pattern, subject, nextLocals, env))
-          return false
-        if (expr.whereClause) {
-          return analyzeRule(expr.whereClause, nextLocals, env)
-        }
-        return true
-      }
-      if (expr.compOp && expr.right) {
-        const left = analyzeValue(expr.subject, locals, env)
-        const right = analyzeValue(expr.right, locals, env)
-        if (!left || !right) return false
-        if (left.kind === "affine" && right.kind === "affine") {
-          const da = left.a - right.a
-          const db = right.b - left.b
-          if (da !== 0) {
-            return recordBoundary(env, db / da)
-          }
-        }
-        return true
-      }
-      return analyzeValue(expr.subject, locals, env) !== undefined
+        return affine(left.a / right.b, left.b / right.b)
+  }
+  throw unprovable
+}
+
+const literal = (value: Literal | undefined): Shape =>
+  value?.$type === "NumberLiteral"
+    ? affine(0, value.negative ? -value.value : value.value)
+    : "other"
+
+class Analysis {
+  readonly facts = new Map<string, FactDecl>()
+  readonly predicates = new Map<string, PredicateDecl>()
+  readonly boundaries = new Set<number>()
+  readonly memo = new Map<string, Shape>()
+  readonly visiting = new Set<string>()
+  remaining = 4096
+
+  constructor(machine: Machine) {
+    for (const section of machine.factsSections) {
+      for (const fact of section.facts) this.facts.set(fact.name, fact)
     }
-    default:
-      return analyzeValue(expr, locals, env) !== undefined
+    for (const pred of machine.predicates) this.predicates.set(pred.name, pred)
+  }
+
+  visit(depth = 0) {
+    if (--this.remaining < 0 || depth > 128) throw unprovable
+  }
+
+  compare(left: Shape, right: Shape) {
+    if (typeof left !== "object" || typeof right !== "object") return
+    const a = left.a - right.a
+    const b = right.b - left.b
+    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) throw unprovable
+    if (a !== 0) this.boundaries.add(b / a)
+  }
+
+  // A fact has no parameters. A predicate can be shared only when all its
+  // argument shapes match, as different offsets imply different boundaries.
+  resolve(
+    name: string,
+    args: ReadonlyArray<Shape>,
+    inspect: () => Shape,
+  ): Shape {
+    const key = name + JSON.stringify(args)
+    const cached = this.memo.get(key)
+    if (cached !== undefined) return cached
+    if (this.visiting.has(name)) throw unprovable
+    this.visiting.add(name)
+    const value = inspect()
+    this.visiting.delete(name)
+    this.memo.set(key, value)
+    return value
+  }
+
+  pattern(
+    node: Pattern,
+    subject: Shape,
+    locals: Map<string, Shape>,
+    depth: number,
+  ) {
+    this.visit(depth)
+    switch (node.$type) {
+      case "WildcardPattern":
+        return
+      case "LiteralPattern":
+        this.compare(subject, literal(node.value))
+        return
+      case "RecordPattern":
+        if (subject !== "event") throw unprovable
+        for (const field of node.fields) {
+          const value = field.name === "consecutive" ? count : "other"
+          if (field.pattern)
+            this.pattern(field.pattern, value, locals, depth + 1)
+          else locals.set(field.name, value)
+        }
+        return
+      case "ConstructorPattern":
+        if (node.called || node.name.includes(".")) throw unprovable
+        locals.set(node.name, subject)
+        return
+    }
+  }
+
+  inspect(
+    node: RuleExpr | Guard | ValueExpr,
+    locals: Locals = empty,
+    depth = 0,
+  ): Shape {
+    this.visit(depth)
+    const next = (expr: RuleExpr | Guard | ValueExpr) =>
+      this.inspect(expr, locals, depth + 1)
+    switch (node.$type) {
+      case "LiteralValue":
+        return literal(node.value)
+      case "NullValue":
+        return "other"
+      case "Group":
+        return next(node.nested)
+      case "Negated": {
+        const value = next(node.operand)
+        if (typeof value !== "object") throw unprovable
+        return affine(-value.a, -value.b)
+      }
+      case "Arithmetic":
+        return arithmetic(node.op, next(node.left), next(node.right))
+      case "PureGuardCall":
+      case "CallOrPathValue": {
+        const path = node.path
+        if (node.$type === "PureGuardCall" || node.isCall) {
+          const pred = this.predicates.get(path)
+          if (!pred || pred.params.length !== node.args.length) throw unprovable
+          const args = node.args.map(next)
+          return this.resolve("predicate:" + path, args, () => {
+            const bindings = new Map(
+              pred.params.map((param, i) => [param.name, args[i]!]),
+            )
+            this.inspect(pred.body, bindings, depth + 1)
+            return "other"
+          })
+        }
+        const local = locals.get(path)
+        if (local !== undefined) return local
+        if (path === "event") return "event"
+        if (path === "event.consecutive") return count
+        if (path === "event.type") return "other"
+        if (path.startsWith("facts.")) {
+          const fact = this.facts.get(path.slice(6))
+          if (fact)
+            return this.resolve(path, [], () =>
+              this.inspect(fact.expr, empty, depth + 1),
+            )
+        }
+        throw unprovable
+      }
+      case "RulesetGuard":
+        if (node.ruleset.$refText !== "trip") throw unprovable
+        return "other"
+      case "GuardBinaryExpr":
+      case "RuleBinaryExpr":
+        next(node.left)
+        next(node.right)
+        return "other"
+      case "GuardGroup":
+      case "GuardUnaryNot":
+      case "RuleUnaryNot":
+        next(node.operand)
+        return "other"
+      case "RuleCompareOrMatch": {
+        const subject = next(node.subject)
+        if (node.isMatch) {
+          if (!node.pattern) throw unprovable
+          const bindings = new Map(locals)
+          this.pattern(node.pattern, subject, bindings, depth + 1)
+          if (node.whereClause)
+            this.inspect(node.whereClause, bindings, depth + 1)
+          return "other"
+        }
+        if (!node.compOp) return subject
+        if (!node.right) throw unprovable
+        this.compare(subject, next(node.right))
+        return "other"
+      }
+      default:
+        throw unprovable
+    }
+  }
+
+  // Only walk containment edges and named dependencies of route and Ready's
+  // REQUEST transitions. Langium has already decoded each string for the VM.
+  routeLiterals(roots: Array<unknown>) {
+    const seen = new Set<object>()
+    const names = new Set<string>()
+    while (roots.length) {
+      const node = roots.pop()
+      if (Array.isArray(node)) {
+        for (const child of node) roots.push(child)
+        continue
+      }
+      if (!Predicate.hasProperty(node, "$type") || seen.has(node)) continue
+      this.visit()
+      seen.add(node)
+      if (
+        node.$type === "StringLiteral" &&
+        Predicate.hasProperty(node, "value") &&
+        typeof node.value === "string"
+      ) {
+        names.add(node.value)
+      }
+      if (
+        (node.$type === "CallOrPathValue" || node.$type === "PureGuardCall") &&
+        Predicate.hasProperty(node, "path") &&
+        typeof node.path === "string"
+      ) {
+        if (node.path.startsWith("facts."))
+          roots.push(this.facts.get(node.path.slice(6))?.expr)
+        else if (
+          node.$type === "PureGuardCall" ||
+          (Predicate.hasProperty(node, "isCall") && node.isCall)
+        ) {
+          roots.push(this.predicates.get(node.path)?.body)
+        }
+      }
+      for (const [key, child] of Object.entries(node)) {
+        if (!key.startsWith("$")) roots.push(child)
+      }
+    }
+    return names
+  }
+
+  samples(minCount: number) {
+    const samples = new Set<number>([minCount])
+    for (const boundary of this.boundaries) {
+      const lo = Math.floor(boundary)
+      const hi = Math.ceil(boundary)
+      for (const n of [lo - 1, lo, hi, hi + 1]) {
+        if (Number.isSafeInteger(n) && n >= minCount) samples.add(n)
+      }
+    }
+    const sorted = [...samples].toSorted((a, b) => a - b)
+    const last = sorted.at(-1)!
+    if (last < Number.MAX_SAFE_INTEGER) sorted.push(last + 1)
+    return sorted
   }
 }
 
-/**
- * Partition integer failure counts on `[minCount, +∞)` using the parsed
- * StateClause AST for `ToolPolicy.trip` and Ready's FAILURE transitions.
- *
- * Returns a complete set of integer sample points covering every comparison
- * boundary and every open interval on `[minCount, +∞)`, or `undefined` when
- * the policy cannot be statically partitioned (e.g. non-linear arithmetic or
- * parse failure), so callers fail closed.
- */
+/** Parse once per review. Never truncate an unprovable partition or a
+ * dependency graph that exceeds the shared analysis budget. */
+export function policyProbes(source: string, minCount = 3) {
+  if (
+    source.length > maxSourceLength ||
+    !Number.isSafeInteger(minCount) ||
+    minCount < 0
+  )
+    return undefined
+  try {
+    parser ??=
+      createStatechartServices(memoryFileSystem).Statechart.parser.LangiumParser
+    const parsed = parser.parse<Model>(source, { buildCst: false })
+    if (parsed.lexerErrors.length || parsed.parserErrors.length)
+      return undefined
+    const machines = parsed.value.machines
+    const [machine] = machines
+    if (machines.length !== 1 || machine?.name !== "ToolPolicy")
+      return undefined
+    const trip = machine.rulesets.find((rule) => rule.name === "trip")
+    const route = machine.rulesets.find((rule) => rule.name === "route")
+    const ready = machine.states.find((state) => state.name === "Ready")
+    if (!trip || !route || ready?.$type !== "CompoundState") return undefined
+    const analysis = new Analysis(machine)
+    const requests: Array<unknown> = [...route.arms]
+    for (const edge of ready.transitions) {
+      if (edge.$type !== "EventTransition") continue
+      const events = new Set(
+        [edge.event, ...edge.additionalEvents].map((event) => event.$refText),
+      )
+      if (events.has("REQUEST")) requests.push(edge.body)
+      if (!events.has("FAILURE")) continue
+      const body = edge.body
+      if (body.$type === "DirectTransitionBody") {
+        if (body.guard) analysis.inspect(body.guard)
+      } else {
+        if (body.ruleset.$refText !== "trip") return undefined
+        for (const arm of body.arms) {
+          const locals = new Map<string, Shape>()
+          analysis.pattern(arm.pattern, "other", locals, 0)
+          if (arm.whereClause) analysis.inspect(arm.whereClause, locals)
+        }
+      }
+    }
+    for (const arm of trip.arms) {
+      const locals = new Map<string, Shape>()
+      if (arm.eventPattern)
+        analysis.pattern(arm.eventPattern, "event", locals, 0)
+      else if (arm.condition) analysis.inspect(arm.condition)
+      else if (!arm.wildcard) return undefined
+      if (arm.whereClause) analysis.inspect(arm.whereClause, locals)
+      if (arm.result) analysis.inspect(arm.result, locals)
+    }
+    return {
+      tripCounts: analysis.samples(minCount),
+      routeLiterals: analysis.routeLiterals(requests),
+    }
+  } catch (error) {
+    if (error === unprovable || error instanceof RangeError) return undefined
+    throw error
+  }
+}
+
 export function tripIntervalSamples(
   source: string,
   minCount = 3,
 ): ReadonlyArray<number> | undefined {
-  const parsed = getParser().parse(source)
-  if (parsed.lexerErrors.length > 0 || parsed.parserErrors.length > 0) {
-    return undefined
-  }
-  const model = parsed.value as AstNode
-  const machines = Array.isArray(model.machines) ? model.machines : []
-  const machine = machines.find(
-    (m): m is AstNode => isNode(m) && m.name === "ToolPolicy",
-  )
-  if (!machine) return undefined
-  const rulesets = Array.isArray(machine.rulesets) ? machine.rulesets : []
-  const trip = rulesets.find(
-    (r): r is AstNode => isNode(r) && r.name === "trip",
-  )
-  if (!trip || !Array.isArray(trip.arms)) return undefined
-
-  const facts = new Map<string, AstNode>()
-  const factsSections = Array.isArray(machine.factsSections)
-    ? machine.factsSections
-    : []
-  for (const section of factsSections) {
-    if (!isNode(section) || !Array.isArray(section.facts)) continue
-    for (const fact of section.facts) {
-      if (isNode(fact) && typeof fact.name === "string") {
-        facts.set(fact.name, fact)
-      }
-    }
-  }
-
-  const predicates = new Map<string, AstNode>()
-  const rawPredicates = Array.isArray(machine.predicates)
-    ? machine.predicates
-    : []
-  for (const pred of rawPredicates) {
-    if (isNode(pred) && typeof pred.name === "string") {
-      predicates.set(pred.name, pred)
-    }
-  }
-
-  const env: Env = {
-    facts,
-    predicates,
-    boundaries: [],
-    visiting: new Set(),
-  }
-
-  // A transition can qualify trip with a predicate whose numeric boundaries
-  // never occur inside the ruleset. Include each such guard in the partition.
-  const ready = Array.isArray(machine.states)
-    ? machine.states.find((state) => isNode(state) && state.name === "Ready")
-    : undefined
-  if (!isNode(ready) || !Array.isArray(ready.transitions)) return undefined
-  for (const edge of ready.transitions) {
-    if (!isNode(edge) || edge.$type !== "EventTransition") continue
-    const events = [
-      edge.event,
-      ...(Array.isArray(edge.additionalEvents) ? edge.additionalEvents : []),
-    ]
-    if (!events.some((event) => isNode(event) && event.$refText === "FAILURE"))
-      continue
-    const body = edge.body
-    if (
-      !isNode(body) ||
-      (body.guard && !analyzeRule(body.guard, new Map(), env))
-    )
-      return undefined
-  }
-
-  for (const arm of trip.arms) {
-    if (!isNode(arm)) return undefined
-    const locals = new Map<string, ValueShape>()
-    if (arm.eventPattern) {
-      if (!analyzePattern(arm.eventPattern, "event", locals, env)) {
-        return undefined
-      }
-      if (arm.whereClause && !analyzeRule(arm.whereClause, locals, env)) {
-        return undefined
-      }
-    } else if (!arm.wildcard) {
-      if (!arm.condition || !analyzeRule(arm.condition, locals, env)) {
-        return undefined
-      }
-    }
-    if (arm.result && !analyzeRule(arm.result, locals, env)) {
-      return undefined
-    }
-  }
-
-  const samples = new Set<number>([minCount])
-  for (const boundary of env.boundaries) {
-    for (const candidate of [
-      Math.floor(boundary) - 1,
-      Math.floor(boundary),
-      Math.ceil(boundary),
-      Math.ceil(boundary) + 1,
-    ]) {
-      if (Number.isSafeInteger(candidate) && candidate >= minCount) {
-        samples.add(candidate)
-      }
-    }
-  }
-  let maxSample = minCount
-  for (const value of samples) {
-    if (value > maxSample) maxSample = value
-  }
-  if (Number.isSafeInteger(maxSample + 1)) {
-    samples.add(maxSample + 1)
-  }
-  return [...samples].toSorted((a, b) => a - b)
+  return policyProbes(source, minCount)?.tripCounts
 }

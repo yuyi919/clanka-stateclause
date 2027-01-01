@@ -24,19 +24,10 @@ export interface Options {
   ) => Effect.Effect<string | undefined, unknown>
 }
 
-const skillsFor = Effect.fnUntraced(function* (directory: string) {
-  const skills = yield* AgentSkills.loadProjectSkills(directory)
-  if (!skills.some((skill) => skill.name === "stateclause-policy")) {
-    skills.push(
-      new AgentSkills.ProvidedSkill({
-        name: "stateclause-policy",
-        description:
-          "Review and propose changes to the active Clanka ToolPolicy.",
-        content: policySkill,
-      }),
-    )
-  }
-  return skills
+const reviewSkill = new AgentSkills.ProvidedSkill({
+  name: "stateclause-policy",
+  description: "Review and propose changes to the active Clanka ToolPolicy.",
+  content: policySkill,
 })
 
 const instructions = `Review Clanka tool policy only. Start by reading readSkill("stateclause-policy").
@@ -45,7 +36,7 @@ A proposal does not activate a policy. Only ask the host to apply when the user 
 Never request, echo, guess or accept a confirmation code. The host handles review outside this conversation.`
 
 const review = Effect.fnUntraced(function* ({ directory, confirm }: Options) {
-  const skills = yield* skillsFor(directory)
+  const skills = yield* AgentSkills.loadProjectSkills(directory)
   const agent = Agent.layerLocal({
     directory,
     discoverEnvironment: false,
@@ -57,7 +48,10 @@ const review = Effect.fnUntraced(function* ({ directory, confirm }: Options) {
       ),
     ],
     instructions: Option.some(instructions),
-    skills,
+    skills: [
+      reviewSkill,
+      ...skills.filter((skill) => skill.name !== reviewSkill.name),
+    ],
     loopTools: Evolution.PolicyEvolutionTools,
   }).pipe(Layer.provide(Evolution.layer(confirm ? { confirm } : {})))
   return Context.get(yield* Layer.build(agent), Agent.Agent)

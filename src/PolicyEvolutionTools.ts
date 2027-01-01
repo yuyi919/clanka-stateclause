@@ -4,14 +4,17 @@ import * as Tool from "effect/ai/Tool"
 import * as Toolkit from "effect/ai/Toolkit"
 import * as Clock from "effect/Clock"
 import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
+import * as Semaphore from "effect/Semaphore"
 import {
   PolicyError,
   type PolicyRequest,
   type PolicySnapshot,
   PolicyStore,
+  requestOrigins,
 } from "./stateclause/Policy.ts"
 import {
   maxSourceLength,
@@ -29,6 +32,7 @@ const Origin = Schema.Literals(["builtin", "project", "user"])
 const Validation = Schema.Struct({
   source: Schema.String,
   active: Schema.Boolean,
+  unavailable: Schema.optionalKey(Schema.Literals(["project", "user"])),
   version: Schema.String,
   origin: Origin,
   revision: Schema.Int,
@@ -178,12 +182,14 @@ const mismatch = () =>
     "test_sc requires route to deny every high-risk probe and trip to enter Cooling from failure 3, with RESET returning to Ready.",
   )
 
-const origins = ["builtin", "custom", "mcp"] as const
+// A request probe and its reset use two of the compiler's 256 steps.
+// Cap both the expanded suite and the total number of source replays.
+const maxProbes = 256
+const maxReplays = 6
+const overBudget = () =>
+  unsafe("Policy verification budget exceeded. Simplify route or trip.")
 
-// Include policy-specific tool names, even when hidden behind a fact or a
-// predicate. These are StateClause 0.3.0's comment and string terminals
-// and Langium's single-character escapes. The host guard is still decisive.
-function highRiskTools(source: string) {
+function highRiskTools(literals: ReadonlySet<string>) {
   const names = new Set([
     "bash",
     "fetch",
@@ -192,27 +198,11 @@ function highRiskTools(source: string) {
     "subagent",
     "messageAgent",
     "removeFile",
-    ...origins,
+    ...requestOrigins,
     high.risk,
     high.type,
+    ...literals,
   ])
-  const escapes: Record<string, string> = {
-    b: "\b",
-    f: "\f",
-    n: "\n",
-    r: "\r",
-    t: "\t",
-    v: "\v",
-    "0": "\0",
-  }
-  const terminals =
-    /\/\/[^\n\r]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g
-  for (const [text] of source.matchAll(terminals)) {
-    if (text.startsWith("/")) continue
-    names.add(
-      text.slice(1, -1).replace(/\\(.)/g, (_, c: string) => escapes[c] ?? c),
-    )
-  }
   let other = "unknown"
   while (names.has(other)) other += "_"
   names.add(other)
@@ -225,24 +215,24 @@ const verify = Effect.fnUntraced(function* (
   runtime: StateClauseRuntime["Service"],
   source: string,
 ) {
-  const validation = yield* runtime.validate(source)
-  if (!validation.ok) {
-    return yield* new PolicyError({
-      kind: "invalid",
-      message:
-        "Static validation failed. Inspect validate_sc({source}) diagnostics.",
-    })
-  }
+  // Compilation already validates the document and the host contract.
   const compiled = yield* runtime.compile(source)
-  const { tripIntervalSamples } = yield* Effect.promise(
+  const { policyProbes } = yield* Effect.promise(
     () => import("./stateclause/TripAnalysis.ts"),
   )
-  const tripCounts = tripIntervalSamples(source, 3)
-  if (!tripCounts) {
+  const plan = yield* Effect.try({
+    try: () => policyProbes(source),
+    catch: () => unsafe("Cannot analyze the policy."),
+  })
+  if (!plan) {
     return yield* unsafe(
       "trip must be statically verifiable as true from the third consecutive failure.",
     )
   }
+  const { tripCounts, routeLiterals } = plan
+  const tools = highRiskTools(routeLiterals)
+  if (tools.size * requestOrigins.length + tripCounts.length > maxProbes)
+    return yield* overBudget()
   // Replay each decision with its observed rule value and RESET. The first
   // two probes are also the short trace displayed by the trusted host.
   const probes = [
@@ -252,8 +242,7 @@ const verify = Effect.fnUntraced(function* (
       expected: cooling,
     })),
   ]
-  const tools = highRiskTools(source)
-  for (const origin of origins) {
+  for (const origin of requestOrigins) {
     for (const tool of tools) {
       if (origin === high.origin && tool === high.tool) continue
       probes.push({ event: { ...high, tool, origin }, expected: denied })
@@ -261,12 +250,10 @@ const verify = Effect.fnUntraced(function* (
   }
 
   let first: Simulation | undefined
-  // Each batch starts in Ready. In addition to the 256-event limit the
-  // compiler budgets rule evaluations across a whole replay. If that limit
-  // is hit, retry a smaller batch at exactly the same probe, down to two.
-  let size = 128
+  let replays = 0
   for (let i = 0; i < probes.length;) {
-    const batch = probes.slice(i, i + size)
+    if (++replays > maxReplays) return yield* overBudget()
+    const batch = probes.slice(i, i + 128)
     const steps = batch.flatMap((probe) => [probe, reset])
     const report = yield* runtime.test({
       source,
@@ -274,31 +261,46 @@ const verify = Effect.fnUntraced(function* (
       initial: ready,
       steps,
     })
-    if (report.error?.code === "step-limit" && batch.length > 2) {
-      size = Math.max(2, Math.floor(batch.length / 2))
-      continue
-    }
-    const expected = [ready, ...steps.map((step) => step.expected)]
-    if (
-      !report.ok ||
-      report.machineName !== "ToolPolicy" ||
-      !isDeepStrictEqual(report.trace, expected)
-    )
+    if (report.machineName !== "ToolPolicy" || report.divergence)
       return yield* mismatch()
-    // Also exercise the dispatch adapter (effect rejection, budget and
-    // reset protocol) against the same scenarios before publication.
-    for (const { event } of batch) {
+    let completed = batch.length
+    if (!report.ok) {
+      if (
+        report.error?.code !== "step-limit" ||
+        report.error.step !== report.trace.length
+      )
+        return yield* mismatch()
+      // The compiler shares its work budget across a batch. Retain only
+      // fully observed decision/RESET pairs. Never halve and replay the
+      // prefix or accept a partial last decision.
+      completed = Math.floor((report.trace.length - 1) / 2)
+      if (completed < 2 || completed >= batch.length) return yield* overBudget()
+    }
+    const observed = report.ok
+      ? report.trace
+      : report.trace.slice(0, 1 + 2 * completed)
+    const expected = [
+      ready,
+      ...steps.slice(0, 2 * completed).map((step) => step.expected),
+    ]
+    if (!isDeepStrictEqual(observed, expected)) return yield* mismatch()
+    for (const { event } of batch.slice(0, completed)) {
       if ("consecutive" in event) {
         if (!(yield* compiled.trip(event.consecutive))) return yield* mismatch()
       } else if ((yield* compiled.route(event)).verdict !== "deny")
         return yield* mismatch()
     }
-    first ??= report
-    i += batch.length
+    first ??= {
+      ok: true,
+      machineName: report.machineName,
+      diagnostics: report.diagnostics,
+      trace: observed.slice(0, 4),
+    }
+    i += completed
   }
   if (!first) return yield* mismatch()
   const trace = yield* Schema.decodeUnknownEffect(SafetyTrace)(
-    first.trace.slice(0, 4),
+    first.trace,
   ).pipe(Effect.mapError(() => unsafe("Invalid policy trace.")))
   return { ...first, trace }
 })
@@ -345,11 +347,21 @@ const unconfirmed = () =>
     message: "A current proposal and explicit host confirmation are required.",
   })
 
+const reviewBase = Effect.fnUntraced(function* (store: PolicyStore["Service"]) {
+  const current = yield* PolicyStore.refresh(store)
+  if (current.unavailable || current.issues.length)
+    return yield* new PolicyError({
+      kind: "conflict",
+      message: "Check policy status and repair the policy file before review.",
+    })
+  return current
+})
+
 const checkBase = Effect.fnUntraced(function* (
   store: PolicyStore["Service"],
   { base, evidence }: Proposal,
 ) {
-  const current = yield* PolicyStore.refresh(store)
+  const current = yield* reviewBase(store)
   if (
     base.source !== current.source ||
     base.version !== current.version ||
@@ -375,13 +387,15 @@ export const layer = <R = never>({
       const runtime = yield* StateClauseRuntime
       const services = yield* Effect.context<R>()
       const pending = yield* Ref.make<Proposal | undefined>(undefined)
+      const reviewing = yield* Semaphore.make(1)
       return PolicyEvolutionTools.of({
         validate_sc: Effect.fnUntraced(function* ({ source }) {
           const current = yield* PolicyStore.refresh(store)
           const checked = source ?? current.source
           return {
             source: checked,
-            active: checked === current.source,
+            active: !current.unavailable && checked === current.source,
+            ...(current.unavailable && { unavailable: current.unavailable }),
             version: current.version,
             origin: current.origin,
             revision: current.revision,
@@ -413,48 +427,60 @@ export const layer = <R = never>({
             initial: scenario.initial,
           })
         }),
-        propose_policy_patch: Effect.fnUntraced(function* ({
-          version,
-          before,
-          after,
-        }) {
-          // A custom store may refresh its snapshot object in place.
-          const current = { ...(yield* PolicyStore.refresh(store)) }
-          if (version !== current.version) return yield* conflict()
-          const offset = current.source.indexOf(before)
-          if (
-            before === after ||
-            offset < 0 ||
-            offset !== current.source.lastIndexOf(before)
-          ) {
-            return yield* new PolicyError({
-              kind: "invalid",
-              message:
-                "Replace exactly one unique, non-empty fragment with different text.",
-            })
-          }
-          const source =
-            current.source.slice(0, offset) +
-            after +
-            current.source.slice(offset + before.length)
-          const { trace } = yield* verify(runtime, source)
-          const evidence = {
-            proposalId: randomUUID(),
-            version,
-            origin: current.origin,
-            diff: renderDiff(current.source, source),
-            trace,
-            expiresAt: (yield* Clock.currentTimeMillis) + 5 * 60_000,
-          }
-          const proposal = { base: current, source, evidence }
-          yield* checkBase(store, proposal)
-          // Replaces any un-taken pending proposal. Proposals already taken by
-          // apply_policy_patch for host confirmation remain unaffected; if an
-          // in-flight confirmation writes a new version, this proposal fails
-          // with conflict on apply.
-          yield* Ref.set(pending, proposal)
-          return structuredClone(evidence)
-        }),
+        propose_policy_patch: Effect.fnUntraced(
+          function* ({ version, before, after }) {
+            // A custom store may refresh its snapshot object in place.
+            const current = { ...(yield* reviewBase(store)) }
+            if (version !== current.version) return yield* conflict()
+            const offset = current.source.indexOf(before)
+            if (
+              before === after ||
+              offset < 0 ||
+              offset !== current.source.lastIndexOf(before)
+            ) {
+              return yield* new PolicyError({
+                kind: "invalid",
+                message:
+                  "Replace exactly one unique, non-empty fragment with different text.",
+              })
+            }
+            const source =
+              current.source.slice(0, offset) +
+              after +
+              current.source.slice(offset + before.length)
+            const { trace } = yield* verify(runtime, source)
+            const evidence = {
+              proposalId: randomUUID(),
+              version,
+              origin: current.origin,
+              diff: renderDiff(current.source, source),
+              trace,
+              expiresAt: (yield* Clock.currentTimeMillis) + 5 * 60_000,
+            }
+            const proposal = { base: current, source, evidence }
+            yield* checkBase(store, proposal)
+            // Replaces any un-taken pending proposal. Proposals already taken by
+            // apply_policy_patch for host confirmation remain unaffected; if an
+            // in-flight confirmation writes a new version, this proposal fails
+            // with conflict on apply.
+            yield* Ref.set(pending, proposal)
+            return structuredClone(evidence)
+          },
+          reviewing.withPermitsIfAvailable(1),
+          Effect.flatMap(
+            Option.match({
+              onNone: () =>
+                Effect.fail(
+                  new PolicyError({
+                    kind: "conflict",
+                    message:
+                      "Another proposal is still being checked in this session.",
+                  }),
+                ),
+              onSome: Effect.succeed,
+            }),
+          ),
+        ),
         apply_policy_patch: Effect.fnUntraced(function* ({ proposalId }) {
           // Take before awaiting the host so a rejected, interrupted or racing
           // call can never reuse a challenge. Unknown IDs leave the slot intact.

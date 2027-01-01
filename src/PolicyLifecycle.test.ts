@@ -8,8 +8,11 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
+import * as TestClock from "effect/testing/TestClock"
 import * as LanguageModel from "effect/ai/LanguageModel"
 import * as Model from "effect/ai/Model"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
@@ -20,7 +23,11 @@ import * as AgentExecutor from "./AgentExecutor.ts"
 import { McpServers } from "./McpServers.ts"
 import * as PolicyAgent from "./PolicyAgent.ts"
 import * as PolicySession from "./PolicySession.ts"
-import type { PolicyConfirmation } from "./PolicyEvolutionTools.ts"
+import {
+  layer as evolution,
+  PolicyEvolutionTools,
+  type PolicyConfirmation,
+} from "./PolicyEvolutionTools.ts"
 import {
   type AuditEvent,
   defaultSnapshot,
@@ -123,7 +130,78 @@ const refusal = <A, E, R>(run: Effect.Effect<A, E, R>, reason: string) =>
   })
 
 describe("end-to-end policy lifecycle", () => {
-  for (const outcome of ["approved", "rejected", "conflict"] as const) {
+  it.effect(
+    "rejects unsafe arithmetic and expires a verified shared-fact proposal before the host prompt",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped()
+        const home = yield* fs.makeTempDirectoryScoped()
+        const file = join(directory, ".clanka", "policy.sc")
+        yield* fs.makeDirectory(dirname(file))
+        const source = defaultSnapshot.source.replace(
+          "ruleset trip",
+          "facts { unit = 1 pair = facts.unit + facts.unit total = facts.pair + facts.pair }\n  ruleset trip",
+        )
+        yield* fs.writeFileString(file, source)
+        const session = yield* Layer.build(
+          PolicySession.layer(directory, { home }),
+        )
+        const store = Context.get(session, PolicyStore)
+        const initial = yield* store.current
+        assert.strictEqual(initial.origin, "project")
+        let prompts = 0
+        yield* Effect.gen(function* () {
+          const toolkit = yield* PolicyEvolutionTools
+          const invalid = toolkit
+            .handle("propose_policy_patch", {
+              version: initial.version,
+              before: ">= 3",
+              after: ">= 3 and facts.total * 9007199254740991 > 0",
+            })
+            .pipe(Effect.flatMap(Stream.runDrain))
+          assert.propertyVal(yield* Effect.flip(invalid), "kind", "unsafe")
+          const submitted = yield* toolkit
+            .handle("propose_policy_patch", {
+              version: initial.version,
+              before: ">= 3",
+              after: ">= 2 and facts.total == 4",
+            })
+            .pipe(Effect.flatMap(Stream.runLast))
+          const { proposalId } = yield* Schema.decodeUnknownEffect(
+            toolkit.tools.propose_policy_patch.successSchema,
+          )(Option.getOrThrow(submitted).encodedResult)
+          yield* TestClock.adjust("5 minutes")
+          const apply = toolkit
+            .handle("apply_policy_patch", { proposalId })
+            .pipe(Effect.flatMap(Stream.runDrain))
+          assert.propertyVal(yield* Effect.flip(apply), "kind", "confirmation")
+          assert.propertyVal(yield* Effect.flip(apply), "kind", "confirmation")
+        }).pipe(
+          Effect.provide(
+            evolution({
+              confirm: () => {
+                prompts++
+                return Effect.undefined
+              },
+            }),
+          ),
+          Effect.provideContext(session),
+        )
+        assert.strictEqual(prompts, 0)
+        assert.strictEqual((yield* store.current).version, initial.version)
+        assert.strictEqual(yield* fs.readFileString(file), source)
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    20_000,
+  )
+
+  for (const outcome of [
+    "approved",
+    "rejected",
+    "conflict",
+    "threw",
+    "interrupted",
+  ] as const) {
     it.live(
       "runs guarded dispatch and isolated Agent review through " + outcome,
       () =>
@@ -144,6 +222,12 @@ describe("end-to-end policy lifecycle", () => {
           yield* fs.writeFileString(
             skill,
             "---\nname: project-review\ndescription: Project review\n---\nPROJECT-REVIEW-INSTRUCTIONS",
+          )
+          const reserved = join(dirname(dirname(skill)), "stateclause-policy")
+          yield* fs.makeDirectory(reserved)
+          yield* fs.writeFileString(
+            join(reserved, "SKILL.md"),
+            "---\nname: stateclause-policy\ndescription: UNRELATED-REVIEW\n---\nProject copy",
           )
           yield* fs.writeFileString(
             join(directory, "AGENTS.md"),
@@ -226,6 +310,9 @@ describe("end-to-end policy lifecycle", () => {
             Effect.gen(function* () {
               confirmations++
               yield* Deferred.succeed(reviewing, review)
+              if (outcome === "threw")
+                throw new Error("Private confirmation error")
+              if (outcome === "interrupted") return yield* Effect.interrupt
               return yield* Deferred.await(entered)
             })
           const agent = Context.get(
@@ -266,7 +353,7 @@ describe("end-to-end policy lifecycle", () => {
           )
           const review = yield* Fiber.join(run)
           assert.strictEqual(confirmations, 1)
-          assert.notInclude(JSON.stringify([review, events]), token)
+          assert.isFalse(JSON.stringify([review, events]).includes(token))
           assert.notInclude(JSON.stringify(review.prompts), "UNRELATED-")
           for (const name of [
             "stateclause-policy",
@@ -298,9 +385,9 @@ describe("end-to-end policy lifecycle", () => {
           const expected =
             outcome === "approved"
               ? candidate
-              : outcome === "rejected"
-                ? original
-                : other
+              : outcome === "conflict"
+                ? other
+                : original
           assert.strictEqual(current.source, expected)
           assert.strictEqual(yield* fs.readFileString(project), expected)
           assert.deepStrictEqual(yield* fs.readDirectory(dirname(project)), [
@@ -319,9 +406,9 @@ describe("end-to-end policy lifecycle", () => {
           } else {
             assert.include(
               evidence.result,
-              outcome === "rejected"
-                ? "explicit host confirmation"
-                : "policy changed",
+              outcome === "conflict"
+                ? "policy changed"
+                : "explicit host confirmation",
             )
             yield* refusal(read, "policy-denied")
           }

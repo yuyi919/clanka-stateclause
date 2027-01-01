@@ -34,18 +34,22 @@ pnpm sync:stateclause --check
 ```
 
 With both package caches populated, `pnpm sync:stateclause --check --offline`
-regenerates the archive and compares its bytes without fetching packages.
+regenerates the archive without fetching packages. It first compares bytes.
+For differences in packaging metadata it verifies the regular file paths,
+contents and executable bits in memory. Matching packages retain the locked
+archive across changes in timestamps, ownership, umask or entry order.
 The SHA-256 at this pin is
 `afa95e81486ba6d41798083cacbdf17429f1876974f1353b169a40e1d8b10d7f`.
 A host build can use `pnpm install --offline --frozen-lockfile` without
 an initialized submodule. The initial npm and pnpm cache fills require
 registry access or a prepared dependency store.
 
-The sync script checks the gitlink and the clean checkout, then uses npm
+The sync script checks the staged gitlink and the clean checkout, then uses npm
 exec to run the Node and pnpm versions declared by StateClause inside that
 checkout (Node 26.15.0 and pnpm 12.29.0). Its own frozen workspace installs only the root and compiler
 projects. Vite+ builds the compiler, and pnpm pack resolves its catalog.
-A deliberate upgrade starts with a committed gitlink change. Run
+On Windows the script invokes native executables or the package managers'
+Node entry points directly. For an upgrade, stage the new gitlink first. Run
 `pnpm sync:stateclause`, update the host lockfile with `pnpm install`, then
 regenerate and review policies. No step publishes a package.
 
@@ -72,7 +76,8 @@ artifacts and the dependency graph consistent across all entry points.
 
 - `pnpm gen:policies` validates the complete `policies/` module and emits
   TypeScript for XState v6. The generation step also embeds the editable
-  default source and a fallback copy of the project policy skill.
+  default source and the trusted policy review skill. A project skill with
+  the same name is ignored during policy review.
   `pnpm check:policies` compares a fresh generation byte for byte, including
   unexpected files. Edit the models and regenerate. The emitted code has no
   Effect adapter.
@@ -91,7 +96,9 @@ artifacts and the dependency graph consistent across all entry points.
   machine start each decision in `Ready`. A `REQUEST` must reach `Allowed`,
   `Pending` or `Denied`. A `FAILURE` stays in `Ready` or reaches `Cooling`.
   Non-ready outcomes must reset to `Ready` without effects. The session's
-  per-tool circuit owns failure counts and cooldown across calls.
+  per-tool circuit owns failure counts and cooldown across calls. Loading
+  probes all three origins and requires high-risk denial and cooling on the
+  third failure. Proposal verification checks a wider range of events.
 - `PolicyStore.current` supplies one snapshot containing its source, origin,
   opaque version, local revision, compiled policy and current diagnostics.
   A decision and its outcome use the same snapshot. Replacements specify
@@ -100,10 +107,13 @@ artifacts and the dependency graph consistent across all entry points.
   policies once and publishes frozen snapshots on refresh. Readers take
   the current pointer without acquiring a lock, reading or hashing a file.
   Review uses `PolicyStore.refresh(store)` to reconcile before approval.
+  If a higher-priority file has no verified version, `unavailable` identifies
+  its origin and the strict guard refuses dispatch.
   The store is the sole publication authority for disk-backed versions.
 - `PolicyDecision` carries the verdict selected by XState. An independent
-  lookup of matched rule IDs supplies audit evidence only. A missing or
-  inconsistent trace uses the observed transition ID instead.
+  lookup of matched rule IDs supplies audit evidence only. A valid graph
+  override or an empty arm list uses the observed transition ID. A thrown
+  lookup or invalid rule value fails the evaluation.
   `AuditSink.record` takes an `AuditEvent` describing the operation, version,
   enforcement mode, state and outcome. Keep raw arguments, tokens, tool
   output and unrestricted error messages out of audit records.

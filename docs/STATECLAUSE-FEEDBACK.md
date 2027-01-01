@@ -35,7 +35,8 @@ These figures exclude the first load and are informational.
    `traceRules`. A public per-transition observation of matched arms would
    let the host record IDs from the exact execution without a separate
    evidence lookup. Clanka uses the observed state for the verdict and a
-   transition ID when rule evidence is unavailable or inconsistent.
+   transition ID for a valid graph override or an empty arm list. Failed
+   trace evaluation now fails the decision.
 2. **Describe the state protocol in the host contract.** The current
    signature checks leave the initial state, effect-free reset and the
    mapping from outcomes to host decisions to the application. A public
@@ -44,9 +45,10 @@ These figures exclude the first load and are informational.
 3. **Distinguish replay limits.** The current `step-limit` code covers both
    the event cap and the aggregate work budget. An otherwise valid suite
    with forty additional first-match arms exhausted the 10,000-step work
-   budget in a single batch. Clanka retries smaller batches at the same
-   probe, retaining a separate limit for live decisions. Distinct typed
-   limit reasons would let callers handle these cases directly.
+   budget in a single batch. Clanka verifies complete decision/reset pairs
+   and resumes at the first unfinished probe, with a cap of six replays.
+   Distinct typed limit reasons and a reusable compiled replay handle would
+   let callers handle these cases without re-parsing the document per batch.
 
 The compiler need not own human approval, file admission, audit sinks,
 wall-clock cooldowns or disk publication. These remain host responsibilities.

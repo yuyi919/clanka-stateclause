@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
+import { existsSync } from "node:fs"
 import { createServer } from "node:http"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
@@ -34,8 +35,12 @@ const provider = (script: string) =>
   Effect.acquireRelease(
     Effect.promise(async () => {
       let calls = 0
-      const server = createServer((request, response) => {
-        request.resume()
+      const prompts: Array<string> = []
+      const server = createServer(async (request, response) => {
+        let body = ""
+        request.setEncoding("utf8")
+        for await (const chunk of request) body += chunk
+        if (body) prompts.push(body)
         if (request.url === "/v1/models") {
           response.writeHead(200, { "content-type": "application/json" })
           response.end(
@@ -102,6 +107,8 @@ const provider = (script: string) =>
         server,
         url: "http://127.0.0.1:" + address.port + "/v1",
         calls: () => calls,
+        received: (value: string) =>
+          prompts.some((body) => body.includes(value)),
       }
     }),
     ({ server }) =>
@@ -111,8 +118,60 @@ const provider = (script: string) =>
       }),
   )
 
+const confirmInTerminal = (
+  directory: string,
+  home: string,
+  args: ReadonlyArray<string>,
+  received: (value: string) => boolean,
+) =>
+  // Exercise the real password prompt against an isolated fixture. The PTY
+  // transcript stays in memory and never enters test output or a recording.
+  Effect.promise(async (signal) => {
+    const argv = [process.execPath, cli, ...args]
+    const command = argv.map((_, i) => `"$ARG_${i}"`).join(" ")
+    const child = spawn(
+      "/usr/bin/script",
+      ["-qef", "-E", "never", "-c", "exec " + command, "/dev/null"],
+      {
+        cwd: directory,
+        env: {
+          HOME: home,
+          XDG_CONFIG_HOME: join(home, ".config"),
+          SHELL: "/bin/sh",
+          ...Object.fromEntries(argv.map((arg, i) => ["ARG_" + i, arg])),
+        },
+        signal,
+        timeout: 30_000,
+      },
+    )
+    const closed = once(child, "close")
+    let terminal = ""
+    let diagnostic = ""
+    let reply = ""
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      diagnostic += chunk
+    })
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      terminal += chunk
+      if (reply || !terminal.includes("Type the code")) return
+      const match = /One-time confirmation ([A-Za-z0-9_-]{22})/.exec(terminal)
+      if (match?.[1]) {
+        reply = match[1]
+        child.stdin.write(reply + "\r")
+      }
+    })
+    try {
+      assert.strictEqual((await closed)[0], 0)
+      assert.isTrue(reply.length > 0)
+      assert.strictEqual(terminal.split(reply).length, 2)
+      assert.isFalse(diagnostic.includes(reply) || received(reply))
+    } finally {
+      child.kill()
+    }
+  })
+
 const run = Effect.fnUntraced(function* (
-  host: "cli" | "acp" | "evolve",
+  host: "cli" | "acp" | "evolve" | "evolve-tty",
   mode: PolicyMode,
   profileOnly = false,
 ) {
@@ -158,16 +217,15 @@ const run = Effect.fnUntraced(function* (
       : join(directory, ".mcp.json"),
     JSON.stringify({ mcpServers: { fixture } }),
   )
+  const reviewing = host === "evolve" || host === "evolve-tty"
   const model = yield* provider(
-    host === "evolve"
-      ? evolve
-      : dispatch(profileOnly ? file : ".clanka/policy.sc"),
+    reviewing ? evolve : dispatch(profileOnly ? file : ".clanka/policy.sc"),
   )
   const args =
     host === "acp"
       ? ["acp", "--model", "openai-compat/offline", "--trust-all-tools"]
       : [
-          ...(host === "evolve" ? ["policy", "evolve"] : []),
+          ...(reviewing ? ["policy", "evolve"] : []),
           "--provider",
           "openai-compat",
           "--model",
@@ -177,6 +235,20 @@ const run = Effect.fnUntraced(function* (
         ]
   if (mode === "audit") args.push("--policy-mode", "audit")
   args.push("--api-url", model.url, "--api-key", "test-only")
+  if (host === "evolve-tty") {
+    yield* confirmInTerminal(directory, home, args, model.received)
+    assert.strictEqual(model.calls(), 2)
+    assert.isEmpty(mcp.authorization)
+    assert.strictEqual(
+      yield* fs.readFileString(file),
+      source.replace(">= 3", ">= 2"),
+    )
+    assert.deepStrictEqual(
+      yield* fs.readDirectory(join(directory, ".clanka")),
+      ["policy.sc"],
+    )
+    return
+  }
   const result = yield* Effect.promise(async (signal) => {
     const child = spawn(process.execPath, [cli, ...args], {
       // A distinct ACP process cwd catches accidental process-wide discovery.
@@ -289,6 +361,17 @@ const run = Effect.fnUntraced(function* (
 })
 
 describe("policy at the public process boundary", () => {
+  it.live.skipIf(
+    process.platform !== "linux" || !existsSync("/usr/bin/script"),
+  )(
+    "applies an evolve proposal through the host terminal without forwarding the reply",
+    () =>
+      run("evolve-tty", "strict").pipe(
+        Effect.scoped,
+        Effect.provide(NodeServices.layer),
+      ),
+    45_000,
+  )
   for (const host of ["cli", "acp"] as const) {
     it.live(
       host +

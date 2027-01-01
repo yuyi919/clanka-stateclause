@@ -46,6 +46,27 @@ filesystem behavior remain untested here. The [guard boundary](../tool-guardrail
 assumes trusted external tools and project roots. The [file protocol](../dynamic-policy.md)
 requires cooperating writers.
 
+## Follow-up review
+
+[Issue 6](https://github.com/yuyi919/clanka-stateclause/issues/6) was checked
+against `1e3a017` with the same compiler pin. After the fixes, `pnpm check`
+and `pnpm build` passed. The serial run passed 820 tests in 57 files with
+the same existing TODO. The table maps the issue items to the regression suites.
+
+| Items    | Outcome                                                                                                                                                          | Coverage                                                                       |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| 1, 11    | The bundled skill takes precedence. Concurrent checks conflict and each confirmation is single-use.                                                              | `PolicyLifecycle`, `PolicyEvolutionTools`, `PolicyHost`                        |
+| 2–4      | The host rejects inexact arithmetic and bounds dependency traversal, decision probes and source replays.                                                         | `TripAnalysis`, `PolicyEvolutionTools`                                         |
+| 5, 6, 10 | The writer checks ownership, recovers local abandoned locks and verifies staged bytes. Refresh resumes after a fault. A cold invalid policy blocks strict calls. | `PolicyStore`, `PolicyFiles`, `PolicyCli`, `ToolGuardrail`                     |
+| 7, 8     | Only one machine is accepted. Probes cover every origin. Failed audit evaluation fails the decision.                                                             | `StateClauseRuntime`, `TripAnalysis`                                           |
+| 9        | Offline sync follows the staged gitlink and preserves the locked archive across packaging metadata changes.                                                      | `scripts/sync-stateclause.test.mjs`, `pnpm sync:stateclause --offline --check` |
+
+The built CLI and ACP were exercised in all three modes with a local model
+fixture. A Linux pseudo-terminal drove acceptance and rejection in temporary
+projects. The test checked prompt isolation, disk contents and the outcome
+when no terminal was present. Windows coverage used package manager and
+profile fixtures on Linux. The cooperating-writer boundary still applies.
+
 ## Repeat the checks
 
 ```sh

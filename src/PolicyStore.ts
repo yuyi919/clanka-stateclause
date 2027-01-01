@@ -3,6 +3,7 @@
  *
  * @since 1.0.0
  */
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Queue from "effect/Queue"
@@ -11,6 +12,11 @@ import { hash, randomUUID } from "node:crypto"
 import { constants, type BigIntStats, watchFile, unwatchFile } from "node:fs"
 import * as fs from "node:fs/promises"
 import { dirname } from "node:path"
+import {
+  sameFile,
+  type VerifyLock,
+  withPolicyLock,
+} from "./stateclause/PolicyLock.ts"
 import { sessionPolicyPaths } from "./stateclause/PolicyFiles.ts"
 import {
   defaultSnapshot,
@@ -58,7 +64,8 @@ const versionOf = (origin: Origin, info: BigIntStats, source: string) =>
   hash("sha256", [info.dev, info.ino, info.mtimeNs, source].join(":"))
 
 async function readFile(file: string) {
-  if (!(await fs.lstat(file)).isFile()) {
+  const entry = await fs.lstat(file, { bigint: true })
+  if (!entry.isFile()) {
     throw failure("unsafe", "Expected a regular policy file, without symlinks")
   }
   const handle = await fs.open(
@@ -67,7 +74,7 @@ async function readFile(file: string) {
   )
   try {
     const info = await handle.stat({ bigint: true })
-    if (!info.isFile())
+    if (!info.isFile() || !sameFile(entry, info))
       throw failure("unsafe", "Expected a regular policy file")
     // A UTF-16 code unit encodes to at most three bytes. Bound even a file
     // growing after stat, and reject malformed UTF-8 instead of repairing it.
@@ -147,22 +154,12 @@ export const validateFile = Effect.fn("PolicyStore.validateFile")(function* (
   yield* runtime.compile(source)
 })
 
-async function locked<A>(location: Location, run: () => Promise<A>) {
+async function locked<A>(
+  location: Location,
+  run: (verify: VerifyLock) => Promise<A>,
+) {
   await checkDirectories(location, true)
-  const lock = location.file + ".lock"
-  try {
-    await fs.mkdir(lock, { mode: 0o700 })
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
-      throw failure("conflict", "Another policy writer holds policy.sc.lock")
-    }
-    throw error
-  }
-  try {
-    return await run()
-  } finally {
-    await fs.rmdir(lock)
-  }
+  return withPolicyLock(location.file, run)
 }
 
 async function write(
@@ -172,20 +169,39 @@ async function write(
   { source, expectedVersion, target = "project" }: PolicyUpdate,
 ) {
   const location = target === "user" ? user : project
-  const commit = async () => {
+  const commit = async (verifyProject: VerifyLock, verifyUser?: VerifyLock) => {
     const temporary = location.file + "." + randomUUID() + ".tmp"
-    const handle = await fs.open(temporary, "wx", 0o600)
+    const handle = await fs.open(
+      temporary,
+      constants.O_CREAT |
+        constants.O_EXCL |
+        constants.O_WRONLY |
+        constants.O_NOFOLLOW,
+      0o600,
+    )
+    let created: BigIntStats | undefined
     try {
-      let info: BigIntStats
       try {
+        created = await handle.stat({ bigint: true })
+        if (!created.isFile() || created.nlink !== 1n) throw conflict()
         await handle.writeFile(source)
         await handle.sync()
-        info = await handle.stat({ bigint: true })
       } finally {
         await handle.close()
       }
-      // Compare the raw, highest-priority file just before publishing. Using
-      // current here would hide a changed, invalid file behind a good snapshot.
+      // Check the bytes and identity after close, when Windows has also
+      // published the final write time. This is only on the commit path.
+      const { info, source: stagedSource } = await readFile(temporary)
+      if (
+        !sameFile(created, info) ||
+        info.nlink !== 1n ||
+        stagedSource !== source
+      )
+        throw conflict()
+      await verifyProject()
+      await verifyUser?.()
+      // Compare the highest-priority disk file, including invalid edits
+      // obscured by a previously verified in-memory snapshot.
       const disk =
         (await read(project)) ?? (await read(user)) ?? defaultSnapshot
       if (
@@ -193,17 +209,34 @@ async function write(
         (target === "user" && disk.origin === "project")
       )
         throw conflict()
+      const staged = await fs.lstat(temporary, { bigint: true })
+      if (
+        !staged.isFile() ||
+        staged.nlink !== 1n ||
+        !sameFile(staged, info) ||
+        staged.ctimeNs !== info.ctimeNs ||
+        staged.size !== info.size
+      )
+        throw conflict()
       await fs.rename(temporary, location.file)
       return versionOf(location.origin, info, source)
     } catch (error) {
-      await fs.rm(temporary, { force: true })
+      // Never unlink another writer's replacement of the staging entry.
+      const staged = await fs
+        .lstat(temporary, { bigint: true })
+        .catch(() => undefined)
+      if (created && staged && sameFile(created, staged)) {
+        await fs.unlink(temporary).catch(() => undefined)
+      }
       throw error
     }
   }
-  // Other projects share the user file. Protect its contents or absence
-  // through rename whenever the current version depends on it.
-  return locked(project, () =>
-    origin === "project" ? commit() : locked(user, commit),
+  // Always acquire in project, user order. A project override depending on
+  // a user or builtin snapshot must protect even an absent user file.
+  return locked(project, (verifyProject) =>
+    origin === "project"
+      ? commit(verifyProject)
+      : locked(user, (verifyUser) => commit(verifyProject, verifyUser)),
   )
 }
 
@@ -233,7 +266,17 @@ const observe = Effect.fnUntraced(function* (
         yield* Queue.take(changes).pipe(Effect.timeoutOption("30 seconds"))
         yield* Effect.sleep(40)
         yield* Queue.clear(changes)
-        yield* refresh
+        yield* refresh.pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.sync(() =>
+                  process.emitWarning(
+                    "Policy refresh failed. Keeping the previous snapshot and watching for changes.",
+                  ),
+                ),
+          ),
+        )
       }),
     ),
   )
@@ -262,11 +305,18 @@ export const layer = (
       const verified = new Map<Origin, Verified>()
       let active = defaultSnapshot
 
-      const select = (candidate: Verified, issues: Array<string>) => {
-        const changed = candidate.version !== active.version
+      const select = (
+        candidate: Verified,
+        issues: Array<string>,
+        unavailable?: Origin,
+      ) => {
+        const changed =
+          candidate.version !== active.version ||
+          active.unavailable !== unavailable
         if (changed || issues.length || active.issues.length) {
           active = Object.freeze({
             ...candidate,
+            ...(unavailable && { unavailable }),
             revision: active.revision + Number(changed),
             issues: Object.freeze(issues),
           })
@@ -293,16 +343,19 @@ export const layer = (
 
       const discover = Effect.gen(function* () {
         const issues: Array<string> = []
+        let unavailable: Origin | undefined
         for (const location of [project, user]) {
           const candidate = yield* load(location).pipe(
             Effect.catch((error) => {
               issues.push(`${location.origin} [${error.kind}] ${error.message}`)
-              return Effect.succeed(verified.get(location.origin))
+              const previous = verified.get(location.origin)
+              if (!previous) unavailable ??= location.origin
+              return Effect.succeed(previous)
             }),
           )
-          if (candidate) return select(candidate, issues)
+          if (candidate) return select(candidate, issues, unavailable)
         }
-        return select(defaultSnapshot, issues)
+        return select(defaultSnapshot, issues, unavailable)
       })
 
       const replace = Effect.fn("PolicyStore.replace")(function* ({

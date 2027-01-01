@@ -8,7 +8,12 @@ import {
   renameSync,
   rmSync,
 } from "node:fs"
-import { join, resolve } from "node:path"
+import { delimiter, dirname, join, resolve } from "node:path"
+import {
+  sameArchive,
+  stagedRevision,
+  windowsLauncher,
+} from "./stateclause-package.mjs"
 
 const root = resolve(import.meta.dirname, "..")
 const vendor = join(root, "vendor/stateclause")
@@ -20,6 +25,13 @@ const check = process.argv.includes("--check")
 const offline = process.argv.includes("--offline") ? ["--offline"] : []
 
 function run(cwd, file, args, capture = false) {
+  if (process.platform === "win32" && (file === "npm" || file === "pnpm")) {
+    const directories = (process.env.PATH ?? "").split(delimiter)
+    if (file === "npm") directories.unshift(dirname(process.execPath))
+    const [program, ...prefix] = windowsLauncher(file, directories)
+    file = program
+    args = [...prefix, ...args]
+  }
   const output = execFileSync(file, args, {
     cwd,
     stdio: capture ? "pipe" : "inherit",
@@ -28,14 +40,14 @@ function run(cwd, file, args, capture = false) {
   return output?.trim()
 }
 
-const pin = run(root, "git", ["rev-parse", "HEAD:vendor/stateclause"], true)
+const pin = stagedRevision(root)
 function checkSource() {
   if (!existsSync(join(vendor, ".git"))) {
     throw new Error("Run git submodule update --init vendor/stateclause first")
   }
   const head = run(vendor, "git", ["rev-parse", "HEAD"], true)
   const dirty = run(vendor, "git", ["status", "--porcelain"], true)
-  if (head !== pin || dirty) {
+  if (head !== pin || stagedRevision(root) !== pin || dirty) {
     throw new Error(
       `Expected a clean vendor/stateclause at ${pin}. Found ${head}\n${dirty}`,
     )
@@ -83,17 +95,21 @@ if (!process.argv.includes("--toolchain")) {
   try {
     const packed = join(stage, "compiler.tgz")
     run(compiler, "pnpm", ["pack", "--out", packed], true)
-    if (check) {
-      if (
-        !existsSync(archive) ||
-        !readFileSync(archive).equals(readFileSync(packed))
-      ) {
-        throw new Error(
-          "Compiler archive differs. Run pnpm sync:stateclause and update the lockfile.",
-        )
-      }
-    } else {
+    checkSource()
+    const existing = existsSync(archive) && readFileSync(archive)
+    const fresh = readFileSync(packed)
+    const unchanged = existing && sameArchive(existing, fresh)
+    if (check && !unchanged) {
+      throw new Error(
+        "Compiler archive differs. Run pnpm sync:stateclause and update the lockfile.",
+      )
+    }
+    if (!unchanged) {
       renameSync(packed, archive)
+    } else if (!existing.equals(fresh)) {
+      console.log(
+        "Compiler files match. Preserved the locked archive across packaging metadata differences.",
+      )
     }
     console.log(
       `${check ? "Verified" : "Packed"} @stateclause/compiler from ${pin}`,

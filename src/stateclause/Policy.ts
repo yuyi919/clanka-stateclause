@@ -14,12 +14,14 @@ export const PolicyMode = Schema.Literals(["strict", "audit", "off"])
 export type PolicyMode = typeof PolicyMode.Type
 export const Verdict = Schema.Literals(["allow", "approval", "deny"])
 export type Verdict = typeof Verdict.Type
+const isVerdict = Schema.is(Verdict)
+export const requestOrigins = ["builtin", "custom", "mcp"] as const
 
 /** The trusted dispatcher supplies these fields, never a tool argument. */
 export interface PolicyRequest {
   readonly type: "REQUEST"
   readonly tool: string
-  readonly origin: "builtin" | "custom" | "mcp"
+  readonly origin: (typeof requestOrigins)[number]
   readonly risk: "low" | "medium" | "high"
 }
 
@@ -60,6 +62,9 @@ export interface PolicySnapshot {
   readonly source: string
   readonly policy: CompiledPolicy
   readonly issues: ReadonlyArray<string>
+  /** A higher-priority file exists without a verified policy at that origin.
+   * Its fallback source is available for inspection only in strict mode. */
+  readonly unavailable?: "project" | "user"
 }
 
 const invalid = () =>
@@ -113,13 +118,11 @@ export function machinePolicy(
     // LiveMachine does not expose matched arms on transitions. The rules
     // bundle supplies audit evidence only. Never let it choose the verdict
     // or attribute a graph override to an arm with a different result.
-    try {
-      const result = trace(event)
-      if (result.value === verdict && result.matchedArms.length)
-        return { verdict, ruleIds: result.matchedArms.map((arm) => arm.ruleId) }
-    } catch {
-      // A graph may skip a rule entirely. Audit the observed transition.
-    }
+    const result = trace(event)
+    if (!isVerdict(result.value)) throw invalid()
+    if (result.value === verdict && result.matchedArms.length)
+      return { verdict, ruleIds: result.matchedArms.map((arm) => arm.ruleId) }
+    // A valid graph override is distinct from a failed audit evaluation.
     return { verdict, ruleIds: [`ToolPolicy.Ready.REQUEST->${state}`] }
   }
   function trip(consecutive: number) {
@@ -127,19 +130,22 @@ export function machinePolicy(
     if (state !== "Ready" && state !== "Cooling") throw invalid()
     return state === "Cooling"
   }
-  // Check the state protocol before replacing the last good snapshot. These
-  // probes constrain shapes and RESET, never the policy's choice of verdict.
-  // The same checks still run on every actual event, including custom names.
+  // Check the actual adapter, including evidence and RESET. Earlier trips
+  // and stricter decisions remain valid.
+  let safe = true
   try {
-    for (const [tool, risk] of [
-      ["readFile", "low"],
-      ["writeFile", "medium"],
-      ["bash", "high"],
-    ] as const) {
-      requestState({ type: "REQUEST", tool, origin: "builtin", risk })
+    for (const origin of requestOrigins) {
+      for (const [tool, risk] of [
+        ["readFile", "low"],
+        ["writeFile", "medium"],
+        ["bash", "high"],
+      ] as const) {
+        const result = route({ type: "REQUEST", tool, origin, risk })
+        if (risk === "high" && result.verdict !== "deny") safe = false
+      }
     }
     trip(1)
-    trip(3)
+    if (!trip(3)) safe = false
   } catch {
     throw new PolicyError({
       kind: "contract",
@@ -147,6 +153,12 @@ export function machinePolicy(
         "Expected effect-free ToolPolicy decisions with RESET returning to Ready",
     })
   }
+  if (!safe)
+    throw new PolicyError({
+      kind: "unsafe",
+      message:
+        "test_sc requires route to deny high-risk requests and trip to enter Cooling by failure 3.",
+    })
   return Object.freeze({
     route: (event: PolicyRequest) =>
       Effect.try({ try: () => route(event), catch: invalid }),

@@ -123,8 +123,10 @@ const make = Effect.fnUntraced(function* (options: Options) {
       const snapshot = yield* store.current
       const { policy, version } = snapshot
       const sequence = yield* Ref.updateAndGet(calls, (n) => n + 1)
-      const route: PolicyDecision = hardDenial
-        ? { verdict: "deny", ruleIds: [hardDenial] }
+      const refusal =
+        hardDenial ?? (snapshot.unavailable && "policy-unavailable")
+      const route: PolicyDecision = refusal
+        ? { verdict: "deny", ruleIds: [refusal] }
         : yield* policy.route(request).pipe(
             Effect.orElseSucceed((): PolicyDecision => ({
               verdict: "deny",
@@ -186,7 +188,7 @@ const make = Effect.fnUntraced(function* (options: Options) {
       let current = yield* tick
       let [admission] = transition(gate, ready, event)
       let reason =
-        hardDenial ??
+        refusal ??
         (admission.value === "Blocked"
           ? readOnly && request.risk !== "low"
             ? "read-only"
@@ -211,8 +213,11 @@ const make = Effect.fnUntraced(function* (options: Options) {
         )
         // The approver must not keep the breaker locked. A concurrent call
         // could have tripped it, or a hot reload could invalidate the consent.
+        const refreshed = yield* PolicyStore.refresh(store)
         const sameVersion =
-          (yield* PolicyStore.refresh(store)).version === version
+          !refreshed.unavailable &&
+          refreshed.version === version &&
+          refreshed.revision === snapshot.revision
         const redirected =
           fileTool && (yield* targetsPolicy(store.paths, tool, params))
         const accepted = ok === true && sameVersion && !redirected
@@ -229,7 +234,7 @@ const make = Effect.fnUntraced(function* (options: Options) {
         current = yield* tick
       }
       const cooling = current.value === "Cooling"
-      if (cooling && !hardDenial) reason = "cooling"
+      if (cooling && !refusal) reason = "cooling"
       const blocked =
         !!hardDenial ||
         (mode === "strict" && (cooling || admission.value !== "Running"))

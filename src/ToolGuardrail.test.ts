@@ -420,6 +420,16 @@ describe("session tool guardrail", () => {
         events.map((e) => e.sequence),
         [1, 1, 2, 2],
       )
+      const unavailable = yield* setup(
+        { mode: "audit", approve: unused },
+        Effect.succeed({ ...defaultSnapshot, unavailable: "project" }),
+      )
+      assert.strictEqual(
+        yield* unavailable.guard.run(read, {}, ok),
+        "private response",
+      )
+      assert.strictEqual(unavailable.events[0]?.reason, "policy-unavailable")
+      assert.strictEqual(unavailable.events[0]?.decision.verdict, "deny")
       const off = yield* setup(
         { mode: "off", approve: unused },
         Effect.die("unexpected policy read"),

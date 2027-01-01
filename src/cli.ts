@@ -510,8 +510,11 @@ const policy = Command.make("policy").pipe(
     evolve,
     Command.make("status", {}, () =>
       Effect.gen(function* () {
-        const { origin, version, revision, issues } = yield* currentPolicy
-        console.log(JSON.stringify({ origin, version, revision, issues }))
+        const { origin, version, revision, issues, unavailable } =
+          yield* currentPolicy
+        console.log(
+          JSON.stringify({ origin, version, revision, issues, unavailable }),
+        )
       }),
     ).pipe(
       Command.withDescription(

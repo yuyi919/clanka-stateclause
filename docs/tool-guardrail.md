@@ -118,14 +118,18 @@ allows review. A dynamic rule may also require approval for a low-risk
 operation.
 
 The interactive CLI prompts at its controlling terminal. The CLI with
-`--prompt` and the ACP command have no ordinary approver. SDK hosts can
+`--prompt` and `clanka acp` have no interactive approval callback. In the
+default `strict` mode ACP denies calls requiring approval, even with
+`--trust-all-tools`. SDK hosts can
 provide a trusted approver to `PolicySession.layer` or `Acp` session
 options. To support approval, supply `approve({ request, params, version, decision })`
 in the layer options. Return an Effect containing the trusted person's
 boolean decision for **that call**. Inspect the exact operation outside the
 agent. Never read a grant from tool input. The host rechecks the policy
-version and circuit when the callback resolves. A changed version, a
-missing callback or a rejected request prevents dispatch.
+version, revision, availability and circuit when the callback resolves.
+A change during review, a missing callback or a rejected request prevents
+strict dispatch. If an invalid file has no previously verified snapshot,
+`policy-unavailable` blocks calls until [repair or removal](dynamic-policy.md).
 
 Strict dispatch copies the arguments before review, including the bytes of
 typed arrays backed by shared memory. A value that cannot be copied gets
