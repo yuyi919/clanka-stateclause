@@ -21,7 +21,10 @@ import {
   type PolicySnapshot,
   PolicyStore,
 } from "./stateclause/Policy.ts"
-import { StateClauseRuntime } from "./stateclause/StateClauseRuntime.ts"
+import {
+  Simulation,
+  StateClauseRuntime,
+} from "./stateclause/StateClauseRuntime.ts"
 
 const readOnly = layer().pipe(
   Layer.provide([PolicyStore.defaults, StateClauseRuntime.layer]),
@@ -47,7 +50,7 @@ const tools = Effect.gen(function* () {
 
 describe("policy evolution tools", () => {
   it.live(
-    "reads the current source, validates drafts and replays a failed assertion using the offline MCP",
+    "reads the current source, validates drafts and replays a failed assertion in process",
     () =>
       Effect.gen(function* () {
         const call = yield* tools
@@ -61,6 +64,11 @@ describe("policy evolution tools", () => {
         assert.isFalse(draft.active)
         assert.isFalse(draft.ok)
         assert.isNotEmpty(draft.diagnostics)
+        const incompatible = yield* call("validate_sc", {
+          source: current.source.replace("origin: string", "origin: number"),
+        })
+        assert.isFalse(incompatible.ok)
+        assert.isNotEmpty(incompatible.diagnostics)
         assert.strictEqual(
           (yield* call("validate_sc", {})).source,
           current.source,
@@ -72,6 +80,13 @@ describe("policy evolution tools", () => {
         assert.deepStrictEqual(replay.trace, [
           initial,
           { state: "Cooling", calls: [] },
+        ])
+        const detailed = yield* call("simulate_sc", {
+          steps: [{ event }],
+          traceRules: true,
+        })
+        assert.deepStrictEqual(detailed.trace[1]?.rules, [
+          { ruleset: "trip", value: true },
         ])
         const failed = yield* call("test_sc", {
           source: current.source,
@@ -146,6 +161,31 @@ describe("mandatory policy checks", () => {
       /trip/,
     ],
     [
+      "an origin-specific allow arm hidden behind a Denied state",
+      defaultSnapshot.source,
+      defaultSnapshot.source
+        .replace(
+          '| _ => "deny"',
+          '| event.tool == "deploy" and event.origin == "mcp" => "allow"\n    | _ => "deny"',
+        )
+        .replace('| "allow" => Allowed', '| "allow" => Denied'),
+      /route/,
+    ],
+    [
+      "a predicate that skips cooling only at a boundary outside the trip ruleset",
+      defaultSnapshot.source,
+      defaultSnapshot.source
+        .replace(
+          "initial Ready",
+          "predicate skip(n: number) { n == 47 }\n  initial Ready",
+        )
+        .replace(
+          "[ruleset trip(event)]",
+          "[ruleset trip(event) and not skip(event.consecutive)]",
+        ),
+      /trip/,
+    ],
+    [
       "skipping the sixth consecutive failure",
       "| event.consecutive >= 3 => true",
       "| event.consecutive == 6 => false\n    | event.consecutive >= 3 => true",
@@ -193,6 +233,37 @@ describe("mandatory policy checks", () => {
       90_000,
     )
   }
+
+  it.live(
+    "checks every batch of rule observations and returns a short review trace",
+    () =>
+      Effect.gen(function* () {
+        const call = yield* tools
+        const extras = Array.from(
+          { length: 40 },
+          (_, i) => '| event.tool == "tool' + i + '" => "deny"',
+        ).join("\n    ")
+        const source = defaultSnapshot.source.replace(
+          '| _ => "deny"',
+          extras + '\n    | _ => "deny"',
+        )
+        const report = yield* call("test_sc", { source })
+        assert.isTrue(report.ok)
+        assert.deepStrictEqual(
+          report.trace.map((item) => item.state),
+          ["Ready", "Denied", "Ready", "Cooling"],
+        )
+        const masked = source
+          .replace(
+            '"tool39" => "deny"',
+            '"tool39" and event.origin == "mcp" => "allow"',
+          )
+          .replace('| "allow" => Allowed', '| "allow" => Denied')
+        const error = yield* Effect.flip(call("test_sc", { source: masked }))
+        assert.propertyVal(error, "kind", "unsafe")
+      }).pipe(Effect.provide(readOnly)),
+    30_000,
+  )
 
   it.live(
     "rechecks the exact proposal after a host challenge before one compare-and-swap",
@@ -273,8 +344,10 @@ describe("mandatory policy checks", () => {
   )
 })
 
+const observations = Schema.decodeUnknownSync(Simulation.fields.trace)
+
 // Isolate timing, failure and concurrency cases from the real compiler and
-// subprocess checks above. The toolkit still decodes and encodes every call.
+// in-process replays above. The toolkit still decodes and encodes every call.
 const fixture = Effect.fnUntraced(function* (
   options: {
     readonly confirm?: (
@@ -287,15 +360,6 @@ const fixture = Effect.fnUntraced(function* (
   let current: PolicySnapshot = { ...defaultSnapshot }
   let writes = 0
   let tests = 0
-  const recorded = {
-    ok: true,
-    machineName: "ToolPolicy",
-    trace: ["Ready", "Denied", "Ready", "Cooling"].map((state) => ({
-      state,
-      calls: [],
-    })),
-    diagnostics: [],
-  }
   const runtime = StateClauseRuntime.of({
     validate: () =>
       Effect.succeed({
@@ -306,12 +370,13 @@ const fixture = Effect.fnUntraced(function* (
         errorCount: 0,
       }),
     compile: () => Effect.succeed(defaultSnapshot.policy),
-    test: () =>
-      Effect.sync(() =>
-        ++tests === 2 && options.rejectSecondCheck
-          ? { ...recorded, ok: false }
-          : recorded,
-      ),
+    test: ({ initial, steps }) =>
+      Effect.sync(() => ({
+        ok: !(++tests === 2 && options.rejectSecondCheck),
+        machineName: "ToolPolicy",
+        trace: observations([initial, ...steps.map((step) => step.expected)]),
+        diagnostics: [],
+      })),
     simulate: () => Effect.die("unexpected simulation"),
     evaluate: () => Effect.die("unexpected evaluation"),
   })

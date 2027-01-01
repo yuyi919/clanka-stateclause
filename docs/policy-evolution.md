@@ -1,24 +1,40 @@
 # Review a policy patch
 
-Clanka exposes five loop tools through `clanka/PolicyEvolutionTools`. Give an
-Agent `loopTools: PolicyEvolutionTools` and provide its handlers from
-`layer({ confirm })`. Use the **same** `PolicyStore` instance as dispatch
-and provide `StateClauseRuntime.layer`. Scope the handlers to the session.
-The project skill lives in
-[.agents/skills/stateclause-policy](../.agents/skills/stateclause-policy/SKILL.md).
+Run `clanka policy evolve` from the project with your usual provider and
+model flags. Ask for a proposal and specify whether you want to request
+activation. The command opens a fresh Agent with separate history and one
+pending proposal slot. It omits general file, process, network, MCP and
+delegation tools. `taskComplete` ends the task and `readSkill` reads only
+preloaded project skills. The host skips redirected skills and supplies a
+bundled [stateclause-policy](../.agents/skills/stateclause-policy/SKILL.md)
+skill when the project has none.
+
+The host displays the checked diff, base version, trace and one-time code
+directly on the controlling terminal. Confirm using the masked prompt
+there. An empty or incorrect answer rejects. With no interactive terminal
+the host refuses activation. Never put a code in a prompt, command argument,
+log, tool call or chat. The tool returns only the outcome.
+
+For SDK use, build `PolicyAgent.layer({ directory, confirm })` in the
+context of the same `PolicySession.layer(directory)` instance used for
+dispatch. It creates an isolated Agent and installs the five loop tools.
+The lower-level `clanka/PolicyEvolutionTools` export supplies the toolkit
+and scoped handlers. Only use those handlers in a similarly restricted
+session. Configure an independent human channel for `confirm` or omit it
+for read-only review.
 
 ## What the agent can do
 
-| Tool                   | Input                      | Result                                                                                                                                                     |
-| ---------------------- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `validate_sc`          | `{}` or `{source}`         | Checked source, active version and origin, local revision and static diagnostics. `active` indicates whether the checked text matches the active snapshot. |
-| `simulate_sc`          | `{steps, source?}`         | Initial observation and one observation per event or virtual time advance. Host actions are recorded by name.                                              |
-| `test_sc`              | `{}` or `{source}`         | Built-in safety checks on the active or supplied source. For a custom test also supply `initial` and `steps` with `expected` observations.                 |
-| `propose_policy_patch` | `{version, before, after}` | One unique literal replacement. Returns a pending proposal ID, expiration time, review diff and verified trace.                                            |
-| `apply_policy_patch`   | `{proposalId}`             | Requests a separate host confirmation. Success returns the new version, origin and revision.                                                               |
+| Tool                   | Input                      | Result                                                                                                                                                                   |
+| ---------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `validate_sc`          | `{}` or `{source}`         | Checked source, active version and origin, local revision and static host-contract diagnostics. `active` indicates whether the checked text matches the active snapshot. |
+| `simulate_sc`          | `{steps, source?}`         | Initial observation and one observation per event or virtual time advance. Host actions are recorded by name. Set `traceRules: true` to include observed rules.          |
+| `test_sc`              | `{}` or `{source}`         | Built-in safety checks on the active or supplied source. For a custom test also supply `initial` and `steps` with `expected` observations.                               |
+| `propose_policy_patch` | `{version, before, after}` | One unique literal replacement. Returns a pending proposal ID, expiration time, review diff and verified trace.                                                          |
+| `apply_policy_patch`   | `{proposalId}`             | Requests a separate host confirmation. Success returns the new version, origin and revision.                                                                             |
 
 Simulation and custom assertions accept the offline compiler's optional
-`machine`, `input`, `guards`, `delays` and `actors` data. Use at most 256
+`machine`, `input`, `guards`, `delays`, `actors` and `traceRules` data. Use at most 256
 steps and 131,072 UTF-16 code units of well-formed source. Unpaired
 surrogates are rejected before a UTF-8 write could change the reviewed
 text. A custom assertion mismatch
@@ -94,15 +110,19 @@ decline. Never echo the generated token back automatically, include it in
 a model message, log it or delegate the prompt to an agent tool. With no
 trusted interactive channel, omit the callback.
 
-The host reruns validation, compiles the application contract, and executes
-the fixed `test_sc` replay before each proposal and again after confirmation.
-The replay asserts that a high-risk request reaches `Denied`, reset returns
-to `Ready`, and failure three enters `Cooling`. Compiled `route` and `trip`
-are checked separately because a machine can hard-code a convincing trace
-while its dispatch rules return different results. For each origin, the host
-probes high-risk built-ins, string literals found in the policy and a name
-absent from the source. It checks the breaker at failure counts 3, 4, 5 and 10. These finite regression checks complement the dispatcher's enforcement
-of the high-risk and breaker limits.
+Before issuing a proposal and again after confirmation the host validates
+and compiles the exact draft. In-process tests observe both the state and
+the actual `route` or `trip` rule value. Each probe includes a reset and a
+check through the live dispatch adapter. The short review trace shows the
+first two decisions. Large suites run in batches and retry a smaller batch
+at the same position on an aggregate compiler step limit.
+
+High-risk probes cover each origin, built-ins, policy string literals and
+an absent name. The host also partitions failure counts from three onward
+using the parsed `trip` rules and transition guards. It samples comparison
+boundaries and intervening integer intervals, rejecting expressions it
+cannot partition. These tests complement the host's hard limits on
+high-risk dispatch and failure streaks.
 
 The active source, version, origin and revision must still match. Only
 `PolicyStore.replace({source, expectedVersion})` can commit the checked

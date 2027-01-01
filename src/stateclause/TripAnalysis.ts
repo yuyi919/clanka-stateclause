@@ -173,9 +173,10 @@ function analyzeValue(
           return undefined
       }
     }
+    case "PureGuardCall":
     case "CallOrPathValue": {
       const path = typeof node.path === "string" ? node.path : ""
-      if (node.isCall) {
+      if (node.isCall || node.$type === "PureGuardCall") {
         const pred = env.predicates.get(path)
         if (!pred || !isNode(pred.body)) return undefined
         const key = `pred:${path}`
@@ -295,11 +296,18 @@ function analyzeRule(
   if (!isNode(node)) return false
   const expr = unwrapRule(node)
   switch (expr.$type) {
+    case "RulesetGuard":
+      // The public contract admits only trip on FAILURE. Its arms are
+      // partitioned separately, including all their facts and predicates.
+      return isNode(expr.ruleset) && expr.ruleset.$refText === "trip"
+    case "GuardBinaryExpr":
     case "RuleBinaryExpr":
       return (
         analyzeRule(expr.left, locals, env) &&
         analyzeRule(expr.right, locals, env)
       )
+    case "GuardGroup":
+    case "GuardUnaryNot":
     case "RuleUnaryNot":
       return analyzeRule(expr.operand, locals, env)
     case "RuleCompareOrMatch": {
@@ -342,7 +350,7 @@ function analyzeRule(
 
 /**
  * Partition integer failure counts on `[minCount, +∞)` using the parsed
- * StateClause AST for `ToolPolicy.trip`.
+ * StateClause AST for `ToolPolicy.trip` and Ready's FAILURE transitions.
  *
  * Returns a complete set of integer sample points covering every comparison
  * boundary and every open interval on `[minCount, +∞)`, or `undefined` when
@@ -397,6 +405,28 @@ export function tripIntervalSamples(
     predicates,
     boundaries: [],
     visiting: new Set(),
+  }
+
+  // A transition can qualify trip with a predicate whose numeric boundaries
+  // never occur inside the ruleset. Include each such guard in the partition.
+  const ready = Array.isArray(machine.states)
+    ? machine.states.find((state) => isNode(state) && state.name === "Ready")
+    : undefined
+  if (!isNode(ready) || !Array.isArray(ready.transitions)) return undefined
+  for (const edge of ready.transitions) {
+    if (!isNode(edge) || edge.$type !== "EventTransition") continue
+    const events = [
+      edge.event,
+      ...(Array.isArray(edge.additionalEvents) ? edge.additionalEvents : []),
+    ]
+    if (!events.some((event) => isNode(event) && event.$refText === "FAILURE"))
+      continue
+    const body = edge.body
+    if (
+      !isNode(body) ||
+      (body.guard && !analyzeRule(body.guard, new Map(), env))
+    )
+      return undefined
   }
 
   for (const arm of trip.arms) {

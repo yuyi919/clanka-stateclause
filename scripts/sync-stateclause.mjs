@@ -15,6 +15,9 @@ const vendor = join(root, "vendor/stateclause")
 const compiler = join(vendor, "packages/statechart-compiler")
 const archive = join(root, "vendor/stateclause-compiler.tgz")
 const check = process.argv.includes("--check")
+// Require the pinned npm toolchain and pnpm store to be populated already.
+// Pass the flag through both package managers, including the isolated run.
+const offline = process.argv.includes("--offline") ? ["--offline"] : []
 
 function run(cwd, file, args, capture = false) {
   const output = execFileSync(file, args, {
@@ -50,12 +53,14 @@ if (!process.argv.includes("--toolchain")) {
   run(vendor, "npm", [
     "exec",
     "--yes",
+    ...offline,
     `--package=node@${node}`,
     `--package=${packageManager}`,
     "--",
     "node",
     import.meta.filename,
     "--toolchain",
+    ...offline,
     ...(check ? ["--check"] : []),
   ])
 } else {
@@ -70,6 +75,7 @@ if (!process.argv.includes("--toolchain")) {
     "@stateclause/workspace",
     "install",
     "--frozen-lockfile",
+    ...offline,
   ])
   run(vendor, "pnpm", ["exec", "vp", "run", "@stateclause/compiler#build:unit"])
   checkSource()

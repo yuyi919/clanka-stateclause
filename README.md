@@ -1,6 +1,64 @@
 # clanka
 
-Make the ai do stuff
+Clanka is a coding agent with a CLI and an Agent Client Protocol (ACP)
+server. This private fork uses StateClause and XState v6 for
+[compaction](docs/compaction.md) and tool policy.
+
+## Run this fork
+
+Use Node 26.15.0 and pnpm 10.28.0. The compiler archive is checked in.
+A regular build needs no submodule checkout. Add `--offline` to the install
+command when the pnpm store already contains the locked dependencies.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+node dist/bin/cli.mjs policy status
+node dist/bin/cli.mjs policy show
+node dist/bin/cli.mjs policy validate
+```
+
+In the examples below, `clanka` stands for this built CLI. Run the policy
+commands from your project root. `clanka policy validate path/to/draft.sc`
+checks a draft without installing it. These inspection commands work
+without a model or credentials.
+
+## Tool policy and review
+
+CLI and ACP sessions start in **strict** mode. A session loads the first
+usable policy from `.clanka/policy.sc` in its project, then
+`~/.config/clanka/policy.sc`, then the [bundled default](policies/default.sc).
+The same guard covers the local executor, worker scripts and MCP calls.
+
+| Mode     | Effect                                                                                                       |
+| -------- | ------------------------------------------------------------------------------------------------------------ |
+| `strict` | Enforce the policy, risk limits and circuit breaker. Calls needing approval fail closed without an approver. |
+| `audit`  | Record what the guard would decide and run ordinary calls without prompting.                                 |
+| `off`    | Skip ordinary policy evaluation, prompts, breaker updates and guard audit.                                   |
+
+Set `--policy-mode strict|audit|off` on `clanka` or `clanka acp`, or set
+`CLANKA_POLICY_MODE`. The flag takes precedence. Strict and audit write
+structured `clanka.tool` events to stderr. ACP stdout stays reserved for
+protocol messages. Interactive CLI approval covers one ordinary call.
+`--prompt` and the ACP command have no ordinary approval channel.
+
+**All modes reserve the policy files.** File tools check paths, links and
+patch destinations before dispatch. The file-backed guard blocks `bash`,
+`run` and `gh` because arbitrary processes can compute write destinations
+at runtime. Only enable trusted MCP servers and SDK extensions. They run
+with their own permissions. See [tool guardrails](docs/tool-guardrail.md).
+
+To review a change, run `clanka policy evolve` with your usual provider and
+model options. The separate Agent reads project skills and uses five
+[policy review tools](docs/policy-evolution.md). Only the host terminal
+can confirm a proposal. Check the diff and enter the one-time code there.
+Leave it blank to reject. Never send the code to a model. A successful
+review atomically installs a project override.
+
+See [dynamic policy loading](docs/dynamic-policy.md),
+[build and integration contracts](docs/ARCHITECTURE-STATECLAUSE.md),
+[acceptance results](docs/reviews/phase-3.md) and
+[upstream feedback](docs/STATECLAUSE-FEEDBACK.md).
 
 ## OpenAI API access
 
@@ -264,7 +322,8 @@ with `session/new`, `session/load` and `session/resume`.
 
 Launchers built for kiro-cli, such as Multica's `kiro` provider, can run
 clanka in its place. They start `clanka acp --trust-all-tools`, a flag clanka
-accepts and ignores, and enable features by kiro-cli version. Pass
+accepts for compatibility. The flag grants no approvals. Launchers enable
+features by kiro-cli version. Pass
 `--reported-version` to set the version clanka reports, for `--version` and in
 the ACP `initialize` response:
 

@@ -90,7 +90,7 @@ export const discover: (options: {
 
   const byName = new Map<string, Skill>()
   for (const { root, source } of roots) {
-    for (const skill of yield* scan(root, source)) {
+    for (const { skill } of yield* scan(root, source)) {
       if (!byName.has(skill.name)) byName.set(skill.name, skill)
     }
   }
@@ -116,7 +116,7 @@ export const discoverProject: (
   const path = yield* Path.Path
   const byName = new Map<string, Skill>()
   for (const root of skillsRoots(path, directory)) {
-    for (const skill of yield* scan(root, "project")) {
+    for (const { skill } of yield* scan(root, "project")) {
       if (!byName.has(skill.name)) byName.set(skill.name, skill)
     }
   }
@@ -127,10 +127,11 @@ export const discoverProject: (
 const scan = Effect.fnUntraced(function* (
   skillsDir: string,
   source: SkillSource,
+  requireLocal = false,
 ) {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
-  const byName = new Map<string, Skill>()
+  const byName = new Map<string, { skill: Skill; content: string }>()
   const entries = yield* fs
     .readDirectory(skillsDir)
     .pipe(Effect.orElseSucceed(() => []))
@@ -141,6 +142,11 @@ const scan = Effect.fnUntraced(function* (
       .pipe(Effect.orElseSucceed((): Array<string> => []))
     if (!files.includes("SKILL.md")) continue
     const location = path.join(skillsDir, entry, "SKILL.md")
+    if (requireLocal) {
+      const real = yield* Effect.option(fs.realPath(location))
+      if (Option.isNone(real) || path.relative(location, real.value) !== "")
+        continue
+    }
     const content = yield* Effect.option(
       fs.stat(location).pipe(
         Effect.filterOrFail((info) => info.type === "File"),
@@ -156,7 +162,10 @@ const scan = Effect.fnUntraced(function* (
       ? singleLine(frontmatter.value.name) || singleLine(entry)
       : singleLine(entry)
     if (byName.has(name)) continue
-    byName.set(name, new Skill({ name, description, location, source }))
+    byName.set(name, {
+      skill: new Skill({ name, description, location, source }),
+      content: content.value,
+    })
   }
   return Array.from(byName.values())
 })
@@ -216,6 +225,31 @@ export class ProvidedSkill extends Schema.Class<ProvidedSkill>("ProvidedSkill")(
     content: Schema.String,
   },
 ) {}
+
+/** Supply project instructions to an executor without filesystem tools.
+ * Resolve the working directory once, reject redirected skill files before
+ * reading them, and use the same bytes for the catalog and readSkill.
+ *
+ * @since 1.0.0
+ * @category Discovery
+ */
+export const loadProjectSkills = Effect.fnUntraced(function* (
+  directory: string,
+) {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const root = yield* Effect.option(fs.realPath(directory))
+  if (Option.isNone(root)) return []
+  const byName = new Map<string, ProvidedSkill>()
+  for (const dir of skillsRoots(path, root.value)) {
+    for (const { skill, content } of yield* scan(dir, "project", true)) {
+      const { name, description } = skill
+      if (!byName.has(name))
+        byName.set(name, new ProvidedSkill({ name, description, content }))
+    }
+  }
+  return Array.from(byName.values())
+})
 
 /**
  * Render the skills prompt section for caller-supplied skills, or `None` for

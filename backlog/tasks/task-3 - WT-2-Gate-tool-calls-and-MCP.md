@@ -1,11 +1,11 @@
 ---
 id: TASK-3
 title: WT-2 Gate tool calls and MCP
-status: In Progress
+status: Done
 assignee:
   - '@codex'
 created_date: '2026-12-30T18:50:08Z'
-updated_date: '2026-12-30T19:20:37Z'
+updated_date: '2027-01-01T16:59:19Z'
 labels: []
 dependencies:
   - TASK-1
@@ -28,7 +28,7 @@ Scripts and tool transports enter handlers through different paths. Authorizatio
 
 ## Definition of Done
 <!-- DOD:BEGIN -->
-- [ ] #1 Run check, the full suite and drift check. Record independent review and public-entry validation.
+- [x] #1 Run check, the full suite and drift check. Record independent review and public-entry validation.
 <!-- DOD:END -->
 
 ## Implementation Plan
@@ -41,4 +41,12 @@ Classify trusted tool metadata with generated rules. Use the finite machine for 
 
 <!-- SECTION:NOTES:BEGIN -->
 Generated independent admission and circuit machines (634d857). The Effect 4 service pins policy versions (3f5a26d). Four boundary tests first failed before wiring and passed at 2e9119c, including real worker and in-memory MCP calls. The RPC suite passed all 5 targeted checks on rerun with the unchanged 2-second watchdog. Two more tests caught reuse across session layers and mutable pending arguments, repaired in ffdd506. A built SDK run returned blocked true, an empty directory and three argument-free JSON audit records. Full-suite checks and independent validation follow.
+
+Reviewed WT-2 at 468e46f (729 passed) and repeated the public SDK, CLI, worker and MCP checks. The file boundary now covers every mode. See docs/reviews/wt-2.md and docs/reviews/phase-3.md.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+CLI and ACP share strict-by-default, session-scoped admission and structured audit. Full serial tests, drift, check and build passed. File-backed sessions block unrestricted process tools in every mode. Trust external servers separately.
+<!-- SECTION:FINAL_SUMMARY:END -->

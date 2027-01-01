@@ -27,8 +27,8 @@ export default defineConfig({
       // These packages locate native binaries or WASM relative to their own files.
       "@silvia-odwyer/photon-node",
       "@vscode/ripgrep",
-      // Keep runtime APIs lazy and use the same installed compiler as its
-      // offline MCP subprocess. Both resolve relative to the host package.
+      // Keep the compiler lazy and share its XState runtime with the host.
+      "xstate",
       "@stateclause/compiler",
       // Optional: the claude provider loads it on first use.
       "@anthropic-ai/claude-agent-sdk",

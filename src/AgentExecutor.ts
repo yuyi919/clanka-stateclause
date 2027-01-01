@@ -312,6 +312,8 @@ export interface LocalOptions<Toolkit extends Toolkit.Any = never> {
   readonly directory: string
   readonly tools?: Toolkit | undefined
   readonly limits?: Limits | undefined
+  /** Set false for a host supplying its own instructions and skill catalog. */
+  readonly discoverEnvironment?: boolean
   /**
    * Built-in tools to leave out of the sandbox and the type declarations.
    * Leaving out `subagent` also leaves out `messageAgent`, and leaving out
@@ -457,16 +459,26 @@ const makeLocalWith = Effect.fnUntraced(function* <
   const toolNames = Array.from(toolEntries.keys())
 
   // Skills are read with readFile, so there are none without it.
-  const offersSkills = "readFile" in tools.tools
+  const offersSkills =
+    options.discoverEnvironment !== false && "readFile" in tools.tools
   const home = homeDirectory()
   const discoverAt = (cwd: string) =>
-    AgentEnvironment.discover({ cwd, startup: startupDirectory, home }).pipe(
-      Effect.map((discovered) =>
-        offersSkills ? discovered : { ...discovered, skills: [] },
-      ),
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, pathService),
-    )
+    options.discoverEnvironment === false
+      ? Effect.succeed<AgentEnvironment.Discovered>({
+          instructions: [],
+          skills: [],
+        })
+      : AgentEnvironment.discover({
+          cwd,
+          startup: startupDirectory,
+          home,
+        }).pipe(
+          Effect.map((discovered) =>
+            offersSkills ? discovered : { ...discovered, skills: [] },
+          ),
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, pathService),
+        )
   // What applies to the environment's directory and is neither in the
   // system prompt nor seen yet.
   const renderEnvironment = Effect.fnUntraced(function* (

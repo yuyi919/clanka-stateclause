@@ -748,7 +748,7 @@ packages:
     resolution: {integrity: sha512-1bnPQqSxSuc3Ii6MhBysoWCg58j97aUjuCSZrGSmDxNqtytIi0k8utUenAwTZN4V5mXXYGsVUI9zeBqy+jBOSQ==}
 
   '@stateclause/compiler@file:vendor/stateclause-compiler.tgz':
-    resolution: {integrity: sha512-GwSqyjd79as0qXQakMtkwuW00SvgPp2YceRFBWI4QSHlzY0mGJWhlievGTu0aSG0owW1wV7Nazv54fUx3fABLA==, tarball: file:vendor/stateclause-compiler.tgz}
+    resolution: {integrity: sha512-hnUWFrV6hl8fseLbdQibEUapwSijX/5wJSCZYCbiFvSnVIY+puJM/1GLwyDv64yc875EOxGzvai319vJJM9ATA==, tarball: file:vendor/stateclause-compiler.tgz}
     version: 0.3.0
     engines: {node: ^22.22.2 || ^24.15.0 || >=26}
     hasBin: true

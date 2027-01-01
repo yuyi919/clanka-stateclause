@@ -1,13 +1,9 @@
 import type * as Compiler from "@stateclause/compiler/browser"
-import { Client } from "@modelcontextprotocol/sdk/client"
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
-import * as Semaphore from "effect/Semaphore"
-import { fileURLToPath } from "node:url"
-import { type CompiledPolicy, PolicyError, Verdict } from "./Policy.ts"
+import { type CompiledPolicy, machinePolicy, PolicyError } from "./Policy.ts"
 
 /** Matches the compiler’s offline protocol limit, in UTF-16 code units. */
 export const maxSourceLength = 131_072
@@ -21,15 +17,25 @@ export interface Scenario {
   readonly guards?: Schema.JsonObject
   readonly delays?: Schema.JsonObject
   readonly actors?: Schema.JsonObject
+  readonly traceRules?: boolean
 }
 
-const Simulation = Schema.Struct({
+export const Simulation = Schema.Struct({
   ok: Schema.Boolean,
   machineName: Schema.NullOr(Schema.String),
   trace: Schema.Array(
     Schema.Struct({
       state: Schema.Json,
       calls: Schema.Array(Schema.String),
+      rules: Schema.optionalKey(
+        Schema.Array(
+          Schema.Struct({
+            ruleset: Schema.String,
+            value: Schema.Json,
+            undefinedPaths: Schema.optionalKey(Schema.Array(Schema.String)),
+          }),
+        ),
+      ),
     }),
   ),
   diagnostics: Schema.Array(Schema.JsonObject),
@@ -61,9 +67,8 @@ const checkSize = (source: string) => {
   }
 }
 
-// StateClause caches Langium services. Serialize access to document building
-// and deletion, while already validated immutable bundles can run concurrently.
-const documents = Semaphore.makeUnsafe(1)
+// The upstream workspace owns the lifetime and lock of temporary documents.
+// Do not serialize unrelated sessions or live machine transitions here.
 const parse = <A>(
   source: string,
   run: (compiler: typeof Compiler) => Promise<A>,
@@ -74,171 +79,121 @@ const parse = <A>(
       return run(await import("@stateclause/compiler/browser"))
     },
     catch: error("invalid"),
-  }).pipe(documents.withPermits(1))
+  })
 
-const validate = (source: string) =>
-  parse(source, (compiler) => compiler.validateStatechartSource(source))
+const validate = (source: string, target: "document" | "policy" = "document") =>
+  parse(source, (compiler) =>
+    compiler.validateStatechartSource(
+      source,
+      target === "policy" ? { contract } : undefined,
+    ),
+  )
 
-const contractError = (message: string) =>
-  new PolicyError({ kind: "contract", message })
+const total = {
+  strategy: "first",
+  optionalEvent: false,
+  hasWildcard: true,
+  parameterType: null,
+} as const
 
-function checkContract(machine: Compiler.MachineOutline) {
-  const contracts = machine.contracts
-  if (
-    machine.name !== "ToolPolicy" ||
-    !contracts ||
-    contracts.input.length ||
-    contracts.slots.length ||
-    machine.contextFields.length
-  ) {
-    throw contractError(
-      "Expected a self-contained ToolPolicy without host bindings, input or context",
-    )
-  }
-  for (const [name, fields] of Object.entries({
-    REQUEST: ["origin:string", "risk:string", "tool:string"],
-    FAILURE: ["consecutive:number"],
-    RESET: [],
-  })) {
-    const event = contracts.events.find((e) => e.name === name)
-    const actual = event?.input.map((p) => `${p.name}:${p.type}`).toSorted()
-    if (
-      !actual ||
-      actual.length !== fields.length ||
-      actual.some((v, i) => v !== fields[i])
-    ) {
-      throw contractError(`Expected event ${name}(${fields.join(", ")})`)
-    }
-  }
-  for (const [name, domain, returns] of [
-    ["route", "REQUEST", '"allow" | "approval" | "deny"'],
-    ["trip", "FAILURE", "boolean"],
-  ] as const) {
-    const rule = machine.rulesets.find((r) => r.name === name)
-    if (
-      !rule ||
-      rule.parameter ||
-      rule.optionalEvent ||
-      !rule.hasWildcard ||
-      rule.strategy !== "first" ||
-      rule.eventDomain?.length !== 1 ||
-      rule.eventDomain[0] !== domain ||
-      rule.returnType !== returns
-    ) {
-      throw contractError(
-        `Expected total ruleset ${name}(event: ${domain}) -> ${returns}`,
-      )
-    }
-  }
+const contract: Compiler.HostContract = {
+  machineName: "ToolPolicy",
+  input: {},
+  exact: true,
+  events: {
+    REQUEST: { tool: "string", origin: "string", risk: "string" },
+    FAILURE: { consecutive: "number" },
+    RESET: {},
+  },
+  rulesets: {
+    route: {
+      ...total,
+      eventDomain: ["REQUEST"],
+      returnType: '"allow" | "approval" | "deny"',
+    },
+    trip: { ...total, eventDomain: ["FAILURE"], returnType: "boolean" },
+  },
 }
 
 const compile = (source: string) =>
   parse<CompiledPolicy>(source, async (compiler) => {
-    const report = await compiler.validateStatechartSource(source)
-    if (!report.ok) {
-      const issue = report.diagnostics.find((d) => d.severity === "error")
+    const outline = await compiler.outlineStatechartSource(source, { contract })
+    if (!outline.ok) {
+      const issue = outline.diagnostics.find((d) => d.severity === "error")
       throw new PolicyError({
-        kind: "invalid",
+        kind: String(issue?.code).startsWith("host-") ? "contract" : "invalid",
         message: issue
           ? `${issue.line}:${issue.column} ${issue.message}`
           : "StateClause validation failed",
       })
     }
-    const outline = await compiler.outlineStatechartSource(source)
     const [machine] = outline.machines
     if (
-      !outline.ok ||
-      outline.machines.length !== 1 ||
-      !machine ||
-      outline.services?.length
+      !machine?.contracts ||
+      outline.services?.length ||
+      machine.initial !== "Ready" ||
+      machine.contextFields.length ||
+      machine.contracts.slots.length ||
+      machine.contracts.internalEvents.length ||
+      machine.contracts.emitted.length ||
+      machine.contracts.output !== null ||
+      machine.states.some((state) => state.kind !== "atomic")
     ) {
-      throw contractError("Expected exactly one ToolPolicy machine")
+      throw new PolicyError({
+        kind: "contract",
+        message:
+          "Expected a flat, self-contained ToolPolicy starting in Ready without context, effects or host bindings",
+      })
     }
-    checkContract(machine)
-    const loaded = await compiler.loadLiveRules(source, { maxSteps: 1_000 })
+
+    // This candidate stays private until PolicyStore publishes its complete
+    // disk snapshot. A separate mutable live store would introduce a second
+    // version authority, independent of the file compare-and-swap.
+    const loaded = await compiler.loadLiveMachine(source, {
+      contract,
+      maxSteps: 1_000,
+    })
     if (!loaded.ok)
-      throw contractError(loaded.errors[0]?.message ?? "No executable policy")
-    const { bundle } = loaded
-    return {
-      route: (request) =>
-        Effect.try({
-          try: () =>
-            bundle.evaluateRuleset("route", {
-              context: {},
-              event: { ...request },
-            }),
-          catch: error("evaluation"),
-        }).pipe(
-          Effect.flatMap((result) =>
-            Schema.decodeUnknownEffect(Verdict)(result.value).pipe(
-              Effect.map((verdict) => ({
-                verdict,
-                ruleIds: result.matchedArms.map((arm) => arm.ruleId),
-              })),
-              Effect.mapError(error("evaluation")),
-            ),
-          ),
-        ),
-      trip: (consecutive) =>
-        Effect.try({
-          try: () =>
-            bundle.evaluateRuleset("trip", {
-              context: {},
-              event: { type: "FAILURE", consecutive },
-            }).value,
-          catch: error("evaluation"),
-        }).pipe(
-          Effect.flatMap(Schema.decodeUnknownEffect(Schema.Boolean)),
-          Effect.mapError(error("evaluation")),
-        ),
-    }
+      throw new PolicyError({
+        kind: "contract",
+        message: loaded.errors[0]?.message ?? "No executable policy",
+      })
+    return machinePolicy(loaded.machine, (event) =>
+      loaded.rules.evaluateRuleset("route", {
+        context: {},
+        event: { ...event },
+      }),
+    )
   })
 
-// The pinned compiler exposes simulation via its public stdio MCP entry.
-// No generated source or policy-supplied host code runs in the agent.
-const replay = (name: "simulate_sc" | "test_sc", scenario: Scenario) =>
-  Effect.tryPromise({
-    try: async (signal) => {
-      checkSize(scenario.source)
-      if (scenario.steps.length > 256) {
-        throw new PolicyError({
-          kind: "invalid",
-          message: "At most 256 simulation steps",
-        })
-      }
-      const client = new Client({ name: "clanka-offline", version: "1" })
-      const transport = new StdioClientTransport({
-        command: process.execPath,
-        args: [fileURLToPath(import.meta.resolve("@stateclause/compiler/mcp"))],
+// The public compiler APIs validate every JSON step, binding and observation
+// before executing it. The same validator also supplies indexed diagnostics
+// for malformed tool input. Keep that single decoding boundary.
+const replay = (check: boolean, scenario: Scenario) =>
+  parse(scenario.source, async (compiler) => {
+    if (scenario.steps.length > 256) {
+      throw new PolicyError({
+        kind: "invalid",
+        message: "At most 256 simulation steps",
       })
-      try {
-        const options = { signal, timeout: 30_000 }
-        await client.connect(transport, options)
-        const result = await client.callTool(
-          {
-            name,
-            arguments: { ...scenario, maxSteps: 256 },
-          },
-          undefined,
-          options,
+    }
+    const { source, ...options } = scenario
+    const data: unknown = { ...options, maxSteps: 256 }
+    return check
+      ? compiler.testStatechartSource(source, data as Compiler.TestOptions)
+      : compiler.simulateStatechartSource(
+          source,
+          data as Compiler.SimulationOptions,
         )
-        return result.structuredContent
-      } finally {
-        await client.close()
-      }
-    },
-    catch: error("transport"),
   }).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(Simulation)),
-    Effect.mapError(error("transport")),
+    Effect.mapError(error("evaluation")),
   )
 
 export class StateClauseRuntime extends Context.Service<
   StateClauseRuntime,
   {
-    readonly validate: (
-      source: string,
-    ) => Effect.Effect<Compiler.ValidateSourceReport, PolicyError>
+    readonly validate: typeof validate
     readonly compile: (
       source: string,
     ) => Effect.Effect<CompiledPolicy, PolicyError>
@@ -267,8 +222,8 @@ export class StateClauseRuntime extends Context.Service<
             maxSteps: 1_000,
           }),
         ),
-      simulate: (scenario) => replay("simulate_sc", scenario),
-      test: (scenario) => replay("test_sc", scenario),
+      simulate: (scenario) => replay(false, scenario),
+      test: (scenario) => replay(true, scenario),
     }),
   )
 }

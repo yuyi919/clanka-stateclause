@@ -1,3 +1,4 @@
 policies/*.sc text eol=lf
+.agents/skills/stateclause-policy/SKILL.md text eol=lf
 src/stateclause/generated/*.ts text eol=lf
 vendor/*.tgz binary

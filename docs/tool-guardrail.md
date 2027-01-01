@@ -1,6 +1,12 @@
 # Guarding tool dispatch
 
-The guard belongs to a Clanka session. Attach it when building the executor
+CLI and ACP use `PolicySession.layer(directory, options)` with `strict` as
+the default. The CLI uses its startup directory. ACP creates a scope per
+session in that session's project directory, including on resume and load.
+Set `--policy-mode` on the chosen command or `CLANKA_POLICY_MODE` in its
+environment. `--trust-all-tools` only preserves launcher compatibility.
+
+In the SDK, attach the session guard when building the executor
 and MCP server layers. Reuse the same layer for the whole session so direct
 and scripted invocations see the same circuit. Remote executors must install
 the boundary on the RPC server that owns the tools.
@@ -8,12 +14,35 @@ the boundary on the RPC server that owns the tools.
 | Mode     | Dispatch                                                                                                                       | Evidence                                             |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- |
 | `strict` | Enforce the current rules, the built-in minimum restrictions and the circuit. Failure to obtain approval blocks the operation. | Admission and completion, or a single blocked event. |
-| `audit`  | Run even when a call would require approval or be blocked. Never prompt.                                                       | The proposed verdict, reason and actual outcome.     |
+| `audit`  | Run ordinary calls even when a rule would block them or ask for approval. Never prompt.                                        | The proposed verdict, reason and actual outcome.     |
 | `off`    | Skip rule evaluation, approvals and circuit updates.                                                                           | No guard events.                                     |
 
-An SDK integration without a guard layer keeps Clanka's original tool
-behavior. Use strict mode to enforce a policy. An audit log alone provides
-no enforcement.
+The CLI host writes JSON lines with `type` set to `clanka.tool` to stderr
+in strict and audit modes. A record identifies the session-local call
+sequence, tool, origin, risk, rule or transition evidence, policy version,
+phase and failure count. Arguments, results and error bodies stay outside
+the audit sink. A bare SDK executor needs an explicit guard layer.
+
+## Reserved files in every mode
+
+File-backed sessions protect the selected project and user policy names,
+including when either is missing. The guard uses the executor's actual
+working directory, resolves link targets and aliases, and checks file
+identity for hard links. It covers creation, replacement, removal, both
+rename endpoints, parent directories, staging files and lock directories.
+It parses all file and move destinations in a patch before any edit.
+After an interactive wait it checks the version and paths again.
+
+`policy-file` refuses reserved operations before approval. `bash`, `run`
+and `gh` return `unrestricted-process` in file-backed sessions. Their
+arguments cannot reliably describe every write an arbitrary process
+could perform. This restriction also applies in `audit` and `off`.
+The host can still use [policy review](policy-evolution.md).
+
+Only connect trusted MCP servers, including those started by `.mcp.json`,
+and trusted extensions. Tool admission cannot limit I/O inside those
+processes or coordinate with unrelated OS users changing paths. Use
+filesystem permissions or an OS sandbox where that isolation is required.
 
 ## Run an offline example
 
@@ -88,7 +117,10 @@ such as writing a file only when read-only is disabled and the active rule
 allows review. A dynamic rule may also require approval for a low-risk
 operation.
 
-To support approval, supply `approve({ request, params, version, decision })`
+The interactive CLI prompts at its controlling terminal. The CLI with
+`--prompt` and the ACP command have no ordinary approver. SDK hosts can
+provide a trusted approver to `PolicySession.layer` or `Acp` session
+options. To support approval, supply `approve({ request, params, version, decision })`
 in the layer options. Return an Effect containing the trusted person's
 boolean decision for **that call**. Inspect the exact operation outside the
 agent. Never read a grant from tool input. The host rechecks the policy

@@ -2,6 +2,7 @@
  * @since 1.0.0
  */
 /** @effect-diagnostics schemaNumber:off */
+import { CurrentDirectory } from "./stateclause/PolicyFiles.ts"
 import { protect, ToolGuardrail } from "./ToolGuardrail.ts"
 import { rgPath } from "@vscode/ripgrep"
 import { parsePatch, patchChunks } from "./ApplyPatch.ts"
@@ -36,10 +37,7 @@ import * as Image from "./Image.ts"
  * @since 1.0.0
  * @category Context
  */
-export class CurrentDirectory extends Context.Service<
-  CurrentDirectory,
-  string
->()("clanka/AgentTools/CurrentDirectory") {}
+export { CurrentDirectory } from "./stateclause/PolicyFiles.ts"
 
 /**
  * @since 1.0.0

@@ -16,8 +16,8 @@ import {
 import {
   maxSourceLength,
   StateClauseRuntime,
+  Simulation,
 } from "./stateclause/StateClauseRuntime.ts"
-import { tripIntervalSamples } from "./stateclause/TripAnalysis.ts"
 
 // Reject unpaired surrogates before UTF-8 persistence could change the
 // reviewed text into a different policy.
@@ -52,25 +52,9 @@ const replayOptions = {
   guards: Schema.optionalKey(Schema.JsonObject),
   delays: Schema.optionalKey(Schema.JsonObject),
   actors: Schema.optionalKey(Schema.JsonObject),
+  traceRules: Schema.optionalKey(Schema.Boolean),
 }
 const Steps = Schema.Array(Schema.JsonObject).check(Schema.isMaxLength(256))
-const Replay = Schema.Struct({
-  ok: Schema.Boolean,
-  machineName: Schema.NullOr(Schema.String),
-  trace: Schema.Array(
-    Schema.Struct({ state: Schema.Json, calls: Schema.Array(Schema.String) }),
-  ),
-  diagnostics: Schema.Array(Schema.JsonObject),
-  error: Schema.optional(
-    Schema.Struct({
-      code: Schema.String,
-      message: Schema.String,
-      step: Schema.optional(Schema.Int),
-    }),
-  ),
-  divergence: Schema.optional(Schema.JsonObject),
-})
-
 const SafetyTrace = Schema.Array(
   Schema.Struct({ state: Schema.String, calls: Schema.Array(Schema.String) }),
 )
@@ -129,9 +113,9 @@ export const PolicyEvolutionTools = Toolkit.make(
   }),
   Tool.make("simulate_sc", {
     description:
-      "Replay up to 256 {event} or {advanceMs} steps offline. Defaults to the active source. No host tools run.",
+      "Replay up to 256 {event} or {advanceMs} steps offline. Set traceRules to include observed rule values. Defaults to the active source. No host tools run.",
     parameters: Schema.Struct({ ...replayOptions, steps: Steps }),
-    success: Replay,
+    success: Simulation,
     failure: PolicyError,
   }),
   Tool.make("test_sc", {
@@ -142,7 +126,7 @@ export const PolicyEvolutionTools = Toolkit.make(
       initial: Schema.optionalKey(Schema.JsonObject),
       steps: Schema.optionalKey(Steps),
     }),
-    success: Replay,
+    success: Simulation,
     failure: PolicyError,
   }),
   Tool.make("propose_policy_patch", {
@@ -170,26 +154,29 @@ export const PolicyEvolutionTools = Toolkit.make(
 )
 
 const ready = { state: "Ready", calls: [] }
-const high = {
+const high: PolicyRequest = {
   type: "REQUEST",
   tool: "bash",
   origin: "builtin",
   risk: "high",
-} satisfies PolicyRequest
-const regression = {
-  machine: "ToolPolicy",
-  initial: ready,
-  steps: [
-    { event: high, expected: { state: "Denied", calls: [] } },
-    { event: { type: "RESET" }, expected: ready },
-    {
-      event: { type: "FAILURE", consecutive: 3 },
-      expected: { state: "Cooling", calls: [] },
-    },
-  ],
 }
+const denied = {
+  state: "Denied",
+  calls: [],
+  rules: [{ ruleset: "route", value: "deny" }],
+}
+const cooling = {
+  state: "Cooling",
+  calls: [],
+  rules: [{ ruleset: "trip", value: true }],
+}
+const reset = { event: { type: "RESET" }, expected: ready }
 
 const unsafe = (message: string) => new PolicyError({ kind: "unsafe", message })
+const mismatch = () =>
+  unsafe(
+    "test_sc requires route to deny every high-risk probe and trip to enter Cooling from failure 3, with RESET returning to Ready.",
+  )
 
 const origins = ["builtin", "custom", "mcp"] as const
 
@@ -232,8 +219,8 @@ function highRiskTools(source: string) {
   return names
 }
 
-// A machine can hard-code the expected states and ignore route/trip. Check
-// the same compiled rules the dispatcher consults as well as the MCP replay.
+// Require actual rule observations in the replay so hard-coded safety states
+// cannot stand in for the public route and trip rules.
 const verify = Effect.fnUntraced(function* (
   runtime: StateClauseRuntime["Service"],
   source: string,
@@ -247,43 +234,73 @@ const verify = Effect.fnUntraced(function* (
     })
   }
   const compiled = yield* runtime.compile(source)
-  const report = yield* runtime.test({ source, ...regression })
-  const expected = [ready, ...regression.steps.map((step) => step.expected)]
-  if (
-    !report.ok ||
-    report.machineName !== regression.machine ||
-    !isDeepStrictEqual(report.trace, expected)
-  ) {
-    return yield* unsafe(
-      "test_sc requires Ready → Denied on a high-risk request, then Ready → Cooling on failure 3.",
-    )
-  }
-  const tools = highRiskTools(source)
-  for (const origin of origins) {
-    for (const tool of tools) {
-      const decision = yield* compiled.route({ ...high, tool, origin })
-      if (decision.verdict !== "deny") {
-        return yield* unsafe("route must deny high-risk requests.")
-      }
-    }
-  }
+  const { tripIntervalSamples } = yield* Effect.promise(
+    () => import("./stateclause/TripAnalysis.ts"),
+  )
   const tripCounts = tripIntervalSamples(source, 3)
   if (!tripCounts) {
     return yield* unsafe(
       "trip must be statically verifiable as true from the third consecutive failure.",
     )
   }
-  for (const count of tripCounts) {
-    if (!(yield* compiled.trip(count))) {
-      return yield* unsafe(
-        "trip must be true from the third consecutive failure.",
-      )
+  // Replay each decision with its observed rule value and RESET. The first
+  // two probes are also the short trace displayed by the trusted host.
+  const probes = [
+    { event: { ...high }, expected: denied },
+    ...tripCounts.map((consecutive) => ({
+      event: { type: "FAILURE", consecutive },
+      expected: cooling,
+    })),
+  ]
+  const tools = highRiskTools(source)
+  for (const origin of origins) {
+    for (const tool of tools) {
+      if (origin === high.origin && tool === high.tool) continue
+      probes.push({ event: { ...high, tool, origin }, expected: denied })
     }
   }
+
+  let first: Simulation | undefined
+  // Each batch starts in Ready. In addition to the 256-event limit the
+  // compiler budgets rule evaluations across a whole replay. If that limit
+  // is hit, retry a smaller batch at exactly the same probe, down to two.
+  let size = 128
+  for (let i = 0; i < probes.length;) {
+    const batch = probes.slice(i, i + size)
+    const steps = batch.flatMap((probe) => [probe, reset])
+    const report = yield* runtime.test({
+      source,
+      machine: "ToolPolicy",
+      initial: ready,
+      steps,
+    })
+    if (report.error?.code === "step-limit" && batch.length > 2) {
+      size = Math.max(2, Math.floor(batch.length / 2))
+      continue
+    }
+    const expected = [ready, ...steps.map((step) => step.expected)]
+    if (
+      !report.ok ||
+      report.machineName !== "ToolPolicy" ||
+      !isDeepStrictEqual(report.trace, expected)
+    )
+      return yield* mismatch()
+    // Also exercise the dispatch adapter (effect rejection, budget and
+    // reset protocol) against the same scenarios before publication.
+    for (const { event } of batch) {
+      if ("consecutive" in event) {
+        if (!(yield* compiled.trip(event.consecutive))) return yield* mismatch()
+      } else if ((yield* compiled.route(event)).verdict !== "deny")
+        return yield* mismatch()
+    }
+    first ??= report
+    i += batch.length
+  }
+  if (!first) return yield* mismatch()
   const trace = yield* Schema.decodeUnknownEffect(SafetyTrace)(
-    report.trace,
+    first.trace.slice(0, 4),
   ).pipe(Effect.mapError(() => unsafe("Invalid policy trace.")))
-  return { ...report, trace }
+  return { ...first, trace }
 })
 
 // Escape terminal controls, bidirectional markers and literal backslashes
@@ -332,7 +349,7 @@ const checkBase = Effect.fnUntraced(function* (
   store: PolicyStore["Service"],
   { base, evidence }: Proposal,
 ) {
-  const current = yield* store.current
+  const current = yield* PolicyStore.refresh(store)
   if (
     base.source !== current.source ||
     base.version !== current.version ||
@@ -360,7 +377,7 @@ export const layer = <R = never>({
       const pending = yield* Ref.make<Proposal | undefined>(undefined)
       return PolicyEvolutionTools.of({
         validate_sc: Effect.fnUntraced(function* ({ source }) {
-          const current = yield* store.current
+          const current = yield* PolicyStore.refresh(store)
           const checked = source ?? current.source
           return {
             source: checked,
@@ -368,17 +385,19 @@ export const layer = <R = never>({
             version: current.version,
             origin: current.origin,
             revision: current.revision,
-            ...(yield* runtime.validate(checked)),
+            ...(yield* runtime.validate(checked, "policy")),
           }
         }),
         simulate_sc: Effect.fnUntraced(function* (scenario) {
           return yield* runtime.simulate({
             ...scenario,
-            source: scenario.source ?? (yield* store.current).source,
+            source:
+              scenario.source ?? (yield* PolicyStore.refresh(store)).source,
           })
         }),
         test_sc: Effect.fnUntraced(function* (scenario) {
-          const source = scenario.source ?? (yield* store.current).source
+          const source =
+            scenario.source ?? (yield* PolicyStore.refresh(store)).source
           if (!scenario.steps && !scenario.initial)
             return yield* verify(runtime, source)
           if (!scenario.steps || !scenario.initial) {
@@ -400,7 +419,7 @@ export const layer = <R = never>({
           after,
         }) {
           // A custom store may refresh its snapshot object in place.
-          const current = { ...(yield* store.current) }
+          const current = { ...(yield* PolicyStore.refresh(store)) }
           if (version !== current.version) return yield* conflict()
           const offset = current.source.indexOf(before)
           if (

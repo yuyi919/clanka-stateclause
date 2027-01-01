@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema"
 import * as SynchronizedRef from "effect/SynchronizedRef"
 import { deserialize, serialize } from "node:v8"
 import { initialTransition, transition } from "xstate"
+import { mutatesFiles, targetsPolicy } from "./stateclause/PolicyFiles.ts"
 import {
   type AuditEvent,
   AuditSink,
@@ -84,9 +85,31 @@ const make = Effect.fnUntraced(function* (options: Options) {
   }
   const run: Service["run"] = (registration, params, invoke) =>
     Effect.gen(function* () {
-      if (mode === "off") return yield* Effect.suspend(invoke)
-
       const { tool, origin } = registration
+      const invalid = params === invalidArguments
+      const fileTool = origin === "builtin" && mutatesFiles(tool)
+      // A shell can construct a filename at run time. A file-backed session
+      // must not delegate arbitrary process execution, even in audit or off.
+      const unrestricted =
+        origin === "builtin" &&
+        store.paths !== undefined &&
+        (tool === "bash" || tool === "run" || tool === "gh")
+      const reserved =
+        fileTool &&
+        !invalid &&
+        (yield* targetsPolicy(store.paths, tool, params))
+      const hardDenial = invalid
+        ? "invalid-arguments"
+        : reserved
+          ? "policy-file"
+          : unrestricted
+            ? "unrestricted-process"
+            : undefined
+      const deny = (reason: string) =>
+        Effect.fail("Tool blocked by policy (" + reason + "): " + tool)
+      if (mode === "off")
+        return yield* hardDenial ? deny(hardDenial) : Effect.suspend(invoke)
+
       const classification = rulesToolGuardrail.evalRule_classifyWithTrace({
         context: {},
         event: { type: "CLASSIFY", tool, origin },
@@ -100,9 +123,8 @@ const make = Effect.fnUntraced(function* (options: Options) {
       const snapshot = yield* store.current
       const { policy, version } = snapshot
       const sequence = yield* Ref.updateAndGet(calls, (n) => n + 1)
-      const invalid = params === invalidArguments
-      const route: PolicyDecision = invalid
-        ? { verdict: "deny", ruleIds: ["invalid-arguments"] }
+      const route: PolicyDecision = hardDenial
+        ? { verdict: "deny", ruleIds: [hardDenial] }
         : yield* policy.route(request).pipe(
             Effect.orElseSucceed((): PolicyDecision => ({
               verdict: "deny",
@@ -163,15 +185,15 @@ const make = Effect.fnUntraced(function* (options: Options) {
 
       let current = yield* tick
       let [admission] = transition(gate, ready, event)
-      let reason = invalid
-        ? "invalid-arguments"
-        : admission.value === "Blocked"
+      let reason =
+        hardDenial ??
+        (admission.value === "Blocked"
           ? readOnly && request.risk !== "low"
             ? "read-only"
             : "policy-denied"
           : admission.value === "Pending"
             ? "approval-required"
-            : "permitted"
+            : "permitted")
       if (
         current.value === "Ready" &&
         admission.value === "Pending" &&
@@ -189,22 +211,28 @@ const make = Effect.fnUntraced(function* (options: Options) {
         )
         // The approver must not keep the breaker locked. A concurrent call
         // could have tripped it, or a hot reload could invalidate the consent.
-        const sameVersion = (yield* store.current).version === version
-        const accepted = ok === true && sameVersion
+        const sameVersion =
+          (yield* PolicyStore.refresh(store)).version === version
+        const redirected =
+          fileTool && (yield* targetsPolicy(store.paths, tool, params))
+        const accepted = ok === true && sameVersion && !redirected
         ;[admission] = transition(gate, admission, {
           type: accepted ? "APPROVE" : "REJECT",
         })
-        reason = !sameVersion
-          ? "policy-changed"
-          : accepted
-            ? "approved"
-            : "approval-denied"
+        reason = redirected
+          ? "policy-file"
+          : !sameVersion
+            ? "policy-changed"
+            : accepted
+              ? "approved"
+              : "approval-denied"
         current = yield* tick
       }
       const cooling = current.value === "Cooling"
-      if (cooling) reason = "cooling"
+      if (cooling && !hardDenial) reason = "cooling"
       const blocked =
-        mode === "strict" && (cooling || admission.value !== "Running")
+        !!hardDenial ||
+        (mode === "strict" && (cooling || admission.value !== "Running"))
       const { generation, failures } = current.context
       yield* record(
         blocked ? "blocked" : "allowed",
@@ -212,10 +240,7 @@ const make = Effect.fnUntraced(function* (options: Options) {
         cooling ? "Cooling" : admission.value,
         failures,
       )
-      if (blocked)
-        return yield* Effect.fail(
-          "Tool blocked by policy (" + reason + "): " + tool,
-        )
+      if (blocked) return yield* deny(reason)
 
       return yield* Effect.suspend(invoke).pipe(
         Effect.onExit((exit) =>
@@ -307,11 +332,7 @@ export function protect<Args extends Array<unknown>, A, E, R>(
   const wrapped = Effect.fnUntraced(function* (...inputs: Args) {
     const guard =
       bound ?? Option.getOrUndefined(yield* Effect.serviceOption(ToolGuardrail))
-    if (
-      !guard ||
-      guard.mode === "off" ||
-      (sameRegistration && existing.bound === guard)
-    ) {
+    if (!guard || (sameRegistration && existing.bound === guard)) {
       return yield* handler(...inputs)
     }
 
@@ -319,7 +340,12 @@ export function protect<Args extends Array<unknown>, A, E, R>(
     // review. V8 serialization copies the bytes of typed array views even
     // for shared backing memory, which structuredClone would keep shared.
     // Only clone tool data. The toolkit's service context stays intact.
-    if (guard.mode === "strict" && inputs.length > 0) {
+    if (
+      (guard.mode === "strict" ||
+        (registration.origin === "builtin" &&
+          mutatesFiles(registration.tool))) &&
+      inputs.length > 0
+    ) {
       inputs[0] = yield* Effect.try((): unknown =>
         deserialize(serialize(inputs[0])),
       ).pipe(Effect.orElseSucceed(() => invalidArguments))
