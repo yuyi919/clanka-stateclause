@@ -4,7 +4,11 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
 import { defaultSource } from "./generated/default.source.ts"
-import { rulesToolPolicy } from "./generated/tool-policy.machine.ts"
+import { initialTransition, transition, type AnyStateMachine } from "xstate"
+import {
+  implementToolPolicy,
+  rulesToolPolicy,
+} from "./generated/tool-policy.machine.ts"
 
 export const PolicyMode = Schema.Literals(["strict", "audit", "off"])
 export type PolicyMode = typeof PolicyMode.Type
@@ -58,32 +62,82 @@ export interface PolicySnapshot {
   readonly issues: ReadonlyArray<string>
 }
 
+const invalid = () =>
+  new PolicyError({
+    kind: "evaluation",
+    message: "Unexpected ToolPolicy transition or effect",
+  })
+
+/** One decision starts in Ready. The per-tool circuit owns the streak and
+ * cooldown across calls. No actor, mutable cursor or timer is shared. */
+export function machinePolicy(
+  machine: AnyStateMachine,
+  trace: (event: PolicyRequest) => {
+    readonly value: unknown
+    readonly matchedArms: ReadonlyArray<{ readonly ruleId: string }>
+  },
+): CompiledPolicy {
+  const [ready, startup] = initialTransition(machine)
+  if (ready.value !== "Ready" || ready.status !== "active" || startup.length) {
+    throw new PolicyError({
+      kind: "contract",
+      message: "ToolPolicy must start in Ready without effects",
+    })
+  }
+  function step(
+    event: PolicyRequest | { type: "FAILURE"; consecutive: number },
+  ) {
+    const [next, effects] = transition(machine, ready, event)
+    if (effects.length || next.status !== "active") throw invalid()
+    if (next.value !== "Ready") {
+      const [reset, actions] = transition(machine, next, { type: "RESET" })
+      if (reset.value !== "Ready" || actions.length) throw invalid()
+    }
+    return next.value
+  }
+  function route(event: PolicyRequest): PolicyDecision {
+    const state = step(event)
+    const verdict =
+      state === "Allowed"
+        ? "allow"
+        : state === "Pending"
+          ? "approval"
+          : state === "Denied"
+            ? "deny"
+            : undefined
+    if (!verdict) throw invalid()
+    // LiveMachine does not expose matched arms on transitions. The rules
+    // bundle supplies audit evidence only. Never let it choose the verdict
+    // or attribute a graph override to an arm with a different result.
+    const result = trace(event)
+    const ruleIds =
+      result.value === verdict
+        ? result.matchedArms.map((arm) => arm.ruleId)
+        : [`ToolPolicy.Ready.REQUEST->${state}`]
+    return { verdict, ruleIds }
+  }
+  function trip(consecutive: number) {
+    const state = step({ type: "FAILURE", consecutive })
+    if (state !== "Ready" && state !== "Cooling") throw invalid()
+    return state === "Cooling"
+  }
+  return Object.freeze({
+    route: (event: PolicyRequest) =>
+      Effect.try({ try: () => route(event), catch: invalid }),
+    trip: (count: number) =>
+      Effect.try({ try: () => trip(count), catch: invalid }),
+  })
+}
+
 export const defaultSnapshot: PolicySnapshot = Object.freeze({
   origin: "builtin",
   version: "builtin:" + hash("sha256", defaultSource),
   revision: 0,
   source: defaultSource,
   issues: Object.freeze([]),
-  policy: Object.freeze({
-    route: (event: PolicyRequest) =>
-      Effect.sync(() => {
-        const result = rulesToolPolicy.evalRule_routeWithTrace({
-          context: {},
-          event,
-        })
-        return {
-          verdict: result.value,
-          ruleIds: result.matchedArms.map((arm) => arm.ruleId),
-        }
-      }),
-    trip: (consecutive: number) =>
-      Effect.sync(() =>
-        rulesToolPolicy.evalRule_trip({
-          context: {},
-          event: { type: "FAILURE", consecutive },
-        }),
-      ),
-  }),
+  policy: machinePolicy(implementToolPolicy({}), (event) =>
+    rulesToolPolicy.evalRule_routeWithTrace({ context: {}, event }),
+  ),
 })
 
 export interface PolicyUpdate {
@@ -92,15 +146,28 @@ export interface PolicyUpdate {
   readonly target?: "project" | "user"
 }
 
+export interface PolicyPaths {
+  readonly project: string
+  readonly user: string
+}
+
 export class PolicyStore extends Context.Service<
   PolicyStore,
   {
+    /** Read a single already published snapshot, including during a write. */
     readonly current: Effect.Effect<PolicySnapshot>
+    /** Explicit freshness barrier for host review, never ordinary dispatch. */
+    readonly refresh?: Effect.Effect<PolicySnapshot>
+    readonly paths?: PolicyPaths
     readonly replace: (
       update: PolicyUpdate,
     ) => Effect.Effect<PolicySnapshot, PolicyError>
   }
 >()("clanka/stateclause/PolicyStore") {
+  static refresh(store: PolicyStore["Service"]) {
+    return store.refresh ?? store.current
+  }
+
   static readonly defaults = Layer.succeed(
     PolicyStore,
     PolicyStore.of({

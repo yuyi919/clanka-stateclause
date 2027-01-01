@@ -5,9 +5,10 @@
  */
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Queue from "effect/Queue"
 import * as Semaphore from "effect/Semaphore"
 import { hash, randomUUID } from "node:crypto"
-import { constants, type BigIntStats } from "node:fs"
+import { constants, type BigIntStats, watchFile, unwatchFile } from "node:fs"
 import * as fs from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -206,21 +207,52 @@ async function write(
   )
 }
 
-/**
- * Build once per project/session. Every observation checks the files again,
- * while compiled policies and fallbacks belong only to this layer instance.
- */
+/** Watch file names, including absent parents and atomic replacements. Node
+ * shares each stat watcher across sessions. Only detach our own listener. */
+const observe = Effect.fnUntraced(function* (
+  paths: ReadonlyArray<string>,
+  refresh: Effect.Effect<PolicySnapshot>,
+) {
+  const changes = yield* Queue.dropping<void>(1)
+  const changed = () => {
+    Queue.offerUnsafe(changes, undefined)
+  }
+  for (const path of paths) {
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        watchFile(path, { persistent: false, interval: 500 }, changed),
+      ),
+      () => Effect.sync(() => unwatchFile(path, changed)),
+    )
+  }
+  // Coalesce editor saves. A slow reconciliation also catches missed events
+  // and filesystems that do not advance timestamps reliably.
+  yield* Effect.forkScoped(
+    Effect.forever(
+      Effect.gen(function* () {
+        yield* Queue.take(changes).pipe(Effect.timeoutOption("30 seconds"))
+        yield* Effect.sleep(40)
+        yield* Queue.clear(changes)
+        yield* refresh
+      }),
+    ),
+  )
+})
+
+/** Build once per project/session. Only refresh and write operations share
+ * the publication queue. A reader never waits for file I/O or compilation. */
 export const layer = (
   options: {
     readonly directory?: string
     readonly home?: string
+    readonly watch?: boolean
   } = {},
 ) =>
   Layer.effect(
     PolicyStore,
     Effect.gen(function* () {
       const runtime = yield* StateClauseRuntime
-      const mutex = yield* Semaphore.make(1)
+      const publications = yield* Semaphore.make(1)
       const local = resolve(options.directory ?? process.cwd(), ".clanka")
       const config = resolve(options.home ?? homedir(), ".config")
       const project: Location = {
@@ -263,7 +295,7 @@ export const layer = (
         return candidate
       })
 
-      const refresh = Effect.gen(function* () {
+      const discover = Effect.gen(function* () {
         const issues: Array<string> = []
         for (const location of [project, user]) {
           const candidate = yield* load(location).pipe(
@@ -291,7 +323,7 @@ export const layer = (
         if (!source.isWellFormed())
           return yield* failure("invalid", "Expected valid Unicode")
         const policy = Object.freeze(yield* runtime.compile(source))
-        const before = yield* refresh
+        const before = yield* discover
         if (
           before.version !== expectedVersion ||
           before.issues.length ||
@@ -313,7 +345,16 @@ export const layer = (
           }),
           Effect.uninterruptible,
         )
-      }, mutex.withPermit)
-      return PolicyStore.of({ current: mutex.withPermit(refresh), replace })
+      }, publications.withPermit)
+      const refresh = publications.withPermit(discover)
+      if (options.watch !== false)
+        yield* observe([project.file, user.file], refresh)
+      yield* refresh
+      return PolicyStore.of({
+        current: Effect.sync(() => active),
+        paths: Object.freeze({ project: project.file, user: user.file }),
+        refresh,
+        replace,
+      })
     }),
   )

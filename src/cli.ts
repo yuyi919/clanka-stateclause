@@ -470,7 +470,9 @@ const policy = Command.make("policy").pipe(
     ),
   ]),
   Command.provide(
-    DynamicPolicy.layer().pipe(Layer.provideMerge(StateClauseRuntime.layer)),
+    DynamicPolicy.layer({ watch: false }).pipe(
+      Layer.provideMerge(StateClauseRuntime.layer),
+    ),
   ),
 )
 

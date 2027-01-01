@@ -47,7 +47,7 @@ const tools = Effect.gen(function* () {
 
 describe("policy evolution tools", () => {
   it.live(
-    "reads the current source, validates drafts and replays a failed assertion using the offline MCP",
+    "reads the current source, validates drafts and replays a failed assertion in process",
     () =>
       Effect.gen(function* () {
         const call = yield* tools

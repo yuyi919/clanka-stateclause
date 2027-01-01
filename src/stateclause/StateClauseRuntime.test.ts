@@ -12,6 +12,62 @@ const request: PolicyRequest = {
 }
 
 describe("StateClauseRuntime", () => {
+  it.live(
+    "uses the live state's verdict and breaker, including graph-only edits",
+    () =>
+      Effect.gen(function* () {
+        const runtime = yield* StateClauseRuntime
+        const edited = source
+          .replace('"allow" => Allowed', '"allow" => Denied')
+          .replace(" [ruleset trip(event)]", "")
+        const policy = yield* runtime.compile(edited)
+        const failure = { type: "FAILURE", consecutive: 1 }
+        const report = yield* runtime.simulate({
+          source: edited,
+          steps: [
+            { event: { ...request } },
+            { event: { type: "RESET" } },
+            { event: failure },
+          ],
+        })
+        assert.deepStrictEqual(
+          report.trace.map((step) => step.state),
+          ["Ready", "Denied", "Ready", "Cooling"],
+        )
+        assert.strictEqual((yield* policy.route(request)).verdict, "deny")
+        assert.isTrue(yield* policy.trip(1))
+        assert.isTrue(yield* policy.trip(1))
+        assert.strictEqual((yield* policy.route(request)).verdict, "deny")
+      }).pipe(Effect.provide(StateClauseRuntime.layer)),
+    30_000,
+  )
+
+  it.live(
+    "accepts equivalent host signatures and rejects invalid state protocols",
+    () =>
+      Effect.gen(function* () {
+        const runtime = yield* StateClauseRuntime
+        const equivalent = source.replace(
+          '"allow" | "approval" | "deny"',
+          '"deny" | "allow" | "approval"',
+        )
+        const policy = yield* runtime.compile(equivalent)
+        assert.strictEqual((yield* policy.route(request)).verdict, "allow")
+        for (const candidate of [
+          source.replace("initial Ready", "initial Denied"),
+          source.replace("events {", "events { EXTRA"),
+          source.replace("events {", "context { n: number = 0 } events {"),
+        ]) {
+          assert.isTrue((yield* runtime.validate(candidate)).ok)
+          assert.strictEqual(
+            (yield* Effect.flip(runtime.compile(candidate))).kind,
+            "contract",
+          )
+        }
+      }).pipe(Effect.provide(StateClauseRuntime.layer)),
+    30_000,
+  )
+
   it.effect(
     "agrees with the AOT rules on verdict, evidence and the trip boundary",
     () =>
@@ -111,7 +167,7 @@ describe("StateClauseRuntime", () => {
   )
 
   it.live(
-    "replays offline with the packed MCP and reports a mismatched expectation",
+    "replays in process and reports a mismatched expectation",
     () =>
       Effect.gen(function* () {
         const runtime = yield* StateClauseRuntime

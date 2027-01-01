@@ -1,10 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
 import * as Context from "effect/Context"
+import * as Deferred from "effect/Deferred"
+import * as Fiber from "effect/Fiber"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
-import nodeFs, { rename } from "node:fs/promises"
+import nodeFs, { lstat, open, rename } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { vi } from "vitest"
 import * as DynamicPolicy from "./PolicyStore.ts"
@@ -19,11 +21,16 @@ const strict = source.replace(">= 3", ">= 1")
 
 vi.mock(import("node:fs/promises"), async (load) => {
   const fs = await load()
-  return { ...fs, rename: vi.fn(fs.rename) }
+  return {
+    ...fs,
+    rename: vi.fn(fs.rename),
+    open: vi.fn(fs.open),
+    lstat: vi.fn(fs.lstat) as typeof fs.lstat,
+  }
 })
 
 const openStore = (directory: string, home: string) =>
-  Layer.build(DynamicPolicy.layer({ directory, home })).pipe(
+  Layer.build(DynamicPolicy.layer({ directory, home, watch: false })).pipe(
     Effect.map((context) => Context.get(context, PolicyStore)),
   )
 
@@ -44,32 +51,138 @@ const provide = Effect.provide([NodeServices.layer, StateClauseRuntime.layer])
 
 describe("dynamic PolicyStore", () => {
   it.effect(
+    "serves concurrent immutable snapshots without filesystem access",
+    () =>
+      Effect.gen(function* () {
+        const { fs, project, open: openLayer } = yield* setup
+        yield* fs.writeFileString(project, strict)
+        const store = yield* openLayer
+        const initial = yield* store.current
+        assert.strictEqual(initial.origin, "project")
+        vi.mocked(lstat).mockClear()
+        vi.mocked(open).mockClear()
+        const snapshots = yield* Effect.all(
+          Array.from({ length: 64 }, () => store.current),
+          { concurrency: "unbounded" },
+        )
+        assert.isTrue(snapshots.every((snapshot) => snapshot === initial))
+        assert.strictEqual(vi.mocked(lstat).mock.calls.length, 0)
+        assert.strictEqual(vi.mocked(open).mock.calls.length, 0)
+        assert.isTrue(Object.isFrozen(initial))
+        assert.isTrue(Object.isFrozen(initial.policy))
+      }).pipe(Effect.scoped, provide),
+    30_000,
+  )
+
+  it.effect(
+    "does not block readers during an in-flight compilation or publish stale work after a write",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped()
+        const home = yield* fs.makeTempDirectoryScoped()
+        const began = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        const runtime = yield* StateClauseRuntime
+        const store = yield* openStore(directory, home).pipe(
+          Effect.provideService(StateClauseRuntime, {
+            ...runtime,
+            compile: (value) =>
+              runtime.compile(value).pipe(
+                Effect.tap(() => Deferred.succeed(began, undefined)),
+                Effect.tap(() => Deferred.await(resume)),
+              ),
+          }),
+        )
+        const before = yield* store.current
+        const writer = yield* store
+          .replace({ source, expectedVersion: before.version })
+          .pipe(Effect.forkScoped)
+        yield* Deferred.await(began)
+        assert.strictEqual(yield* store.current, before)
+        yield* Deferred.succeed(resume, undefined)
+        const published = yield* Fiber.join(writer)
+        assert.strictEqual(yield* store.current, published)
+        assert.strictEqual(yield* PolicyStore.refresh(store), published)
+      }).pipe(Effect.scoped, provide),
+    20_000,
+  )
+
+  it.live(
+    "tracks creation, edits, atomic replacement and fallback through the scoped watcher",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped()
+        const home = yield* fs.makeTempDirectoryScoped()
+        const project = join(directory, ".clanka", "policy.sc")
+        const user = join(home, ".config", "clanka", "policy.sc")
+        const store = Context.get(
+          yield* Layer.build(DynamicPolicy.layer({ directory, home })),
+          PolicyStore,
+        )
+        const until = (predicate: (value: typeof defaultSnapshot) => boolean) =>
+          Effect.gen(function* () {
+            while (true) {
+              const snapshot = yield* store.current
+              if (predicate(snapshot)) return snapshot
+              yield* Effect.sleep(20)
+            }
+          }).pipe(Effect.timeout(5000))
+        assert.strictEqual((yield* store.current).origin, "builtin")
+        yield* fs.makeDirectory(dirname(user), { recursive: true })
+        yield* fs.writeFileString(user, source)
+        const lower = yield* until((value) => value.origin === "user")
+        yield* fs.makeDirectory(dirname(project))
+        yield* fs.writeFileString(project, strict)
+        const higher = yield* until((value) => value.origin === "project")
+        assert.isTrue(yield* higher.policy.trip(1))
+        yield* fs.writeFileString(project, "incomplete")
+        const rejected = yield* until((value) => value.issues.length > 0)
+        assert.strictEqual(rejected.version, higher.version)
+        yield* fs.writeFileString(project + ".new", source)
+        yield* fs.rename(project + ".new", project)
+        const repaired = yield* until(
+          (value) => value.version !== higher.version,
+        )
+        assert.isEmpty(repaired.issues)
+        assert.isFalse(yield* repaired.policy.trip(1))
+        yield* fs.remove(project)
+        yield* until((value) => value.version === lower.version)
+      }).pipe(Effect.scoped, provide),
+    30_000,
+  )
+
+  it.effect(
     "discovers files in precedence order, re-reads identical timestamps and handles deletion",
     () =>
       Effect.gen(function* () {
         const { fs, store, user, project } = yield* setup
-        assert.strictEqual(yield* store.current, defaultSnapshot)
+        assert.strictEqual(yield* PolicyStore.refresh(store), defaultSnapshot)
         yield* fs.writeFileString(user, source)
-        const lower = yield* store.current
+        const lower = yield* PolicyStore.refresh(store)
         assert.strictEqual(lower.origin, "user")
         assert.strictEqual(lower.revision, 1)
         yield* fs.writeFileString(project, source)
         yield* fs.utimes(project, 1, 1)
-        const before = yield* store.current
+        const before = yield* PolicyStore.refresh(store)
         assert.strictEqual(before.origin, "project")
         assert.notStrictEqual(before.version, lower.version)
         yield* fs.writeFileString(project, strict)
         yield* fs.utimes(project, 1, 1)
-        const after = yield* store.current
+        const after = yield* PolicyStore.refresh(store)
         assert.notStrictEqual(after.version, before.version)
         assert.strictEqual(after.revision, before.revision + 1)
         assert.isTrue(yield* after.policy.trip(1))
         assert.isFalse(yield* before.policy.trip(1))
         assert.strictEqual(yield* store.current, after)
         yield* fs.remove(project)
-        assert.strictEqual((yield* store.current).version, lower.version)
+        assert.strictEqual(
+          (yield* PolicyStore.refresh(store)).version,
+          lower.version,
+        )
         yield* fs.remove(user)
-        const builtin = yield* store.current
+        const builtin = yield* PolicyStore.refresh(store)
         assert.strictEqual(builtin.origin, "builtin")
         assert.strictEqual(builtin.revision, after.revision + 2)
       }).pipe(Effect.scoped, provide),
@@ -83,7 +196,7 @@ describe("dynamic PolicyStore", () => {
         const { fs, store, user, project, open } = yield* setup
         yield* fs.writeFileString(user, source)
         yield* fs.writeFileString(project, strict)
-        const before = yield* store.current
+        const before = yield* PolicyStore.refresh(store)
         for (const [candidate, kind] of [
           ["machine {", "invalid"],
           [source.replaceAll("RESET", "RETRY"), "contract"],
@@ -93,7 +206,7 @@ describe("dynamic PolicyStore", () => {
           [" ".repeat(3 * maxSourceLength + 1), "invalid"],
         ] as const) {
           yield* fs.writeFileString(project, candidate)
-          const rejected = yield* store.current
+          const rejected = yield* PolicyStore.refresh(store)
           assert.strictEqual(rejected.version, before.version)
           assert.strictEqual(rejected.revision, before.revision)
           assert.strictEqual(rejected.source, strict)
@@ -102,12 +215,15 @@ describe("dynamic PolicyStore", () => {
           assert.include(rejected.issues.join(" "), kind)
         }
         yield* fs.writeFile(project, new Uint8Array([0xff, 0xfe]))
-        assert.strictEqual((yield* store.current).version, before.version)
+        assert.strictEqual(
+          (yield* PolicyStore.refresh(store)).version,
+          before.version,
+        )
         const cold = yield* (yield* open).current
         assert.strictEqual(cold.origin, "user")
         assert.isNotEmpty(cold.issues)
         yield* fs.writeFileString(project, source)
-        const fixed = yield* store.current
+        const fixed = yield* PolicyStore.refresh(store)
         assert.strictEqual(fixed.revision, before.revision + 1)
         assert.isEmpty(fixed.issues)
         assert.isFalse(yield* fixed.policy.trip(1))
@@ -119,7 +235,7 @@ describe("dynamic PolicyStore", () => {
     () =>
       Effect.gen(function* () {
         const { fs, store, user, project, open } = yield* setup
-        const expectedVersion = (yield* store.current).version
+        const expectedVersion = (yield* PolicyStore.refresh(store)).version
         for (const [candidate, kind] of [
           ["machine {", "invalid"],
           [source.replaceAll("RESET", "RETRY"), "contract"],
@@ -171,7 +287,7 @@ describe("dynamic PolicyStore", () => {
       Effect.gen(function* () {
         const { fs, store, user, project } = yield* setup
         yield* fs.writeFileString(user, strict)
-        const known = yield* store.current
+        const known = yield* PolicyStore.refresh(store)
         yield* fs.writeFileString(project, "incomplete")
         const attempt = store.replace({
           source,
@@ -181,9 +297,12 @@ describe("dynamic PolicyStore", () => {
         assert.strictEqual(yield* fs.readFileString(project), "incomplete")
         yield* fs.writeFileString(project, source)
         assert.strictEqual((yield* Effect.flip(attempt)).kind, "conflict")
-        const projectVersion = (yield* store.current).version
+        const projectVersion = (yield* PolicyStore.refresh(store)).version
         yield* fs.writeFileString(project, source.replaceAll("trip", "retry"))
-        assert.strictEqual((yield* store.current).version, projectVersion)
+        assert.strictEqual(
+          (yield* PolicyStore.refresh(store)).version,
+          projectVersion,
+        )
         const changed = yield* Effect.flip(
           store.replace({ source: strict, expectedVersion: projectVersion }),
         )
@@ -206,7 +325,7 @@ describe("dynamic PolicyStore", () => {
       Effect.gen(function* () {
         const { fs, store, open, project } = yield* setup
         const peer = yield* open
-        const initial = yield* store.current
+        const initial = yield* PolicyStore.refresh(store)
         const expectedVersion = initial.version
         const results = yield* Effect.all(
           [
@@ -225,8 +344,14 @@ describe("dynamic PolicyStore", () => {
         assert.isDefined(success)
         const winner = success.success
         assert.strictEqual(yield* fs.readFileString(project), winner.source)
-        assert.strictEqual((yield* store.current).version, winner.version)
-        assert.strictEqual((yield* peer.current).version, winner.version)
+        assert.strictEqual(
+          (yield* PolicyStore.refresh(store)).version,
+          winner.version,
+        )
+        assert.strictEqual(
+          (yield* PolicyStore.refresh(peer)).version,
+          winner.version,
+        )
         const update = {
           source: winner.source,
           expectedVersion: winner.version,
@@ -255,7 +380,7 @@ describe("dynamic PolicyStore", () => {
             home,
           )
           if (origin === "user") yield* fs.writeFileString(user, source)
-          const initial = yield* store.current
+          const initial = yield* PolicyStore.refresh(store)
           assert.strictEqual(initial.origin, origin)
           const expectedVersion = initial.version
           const competing = peer.replace({
@@ -263,10 +388,13 @@ describe("dynamic PolicyStore", () => {
             expectedVersion,
             target: "user",
           })
+          const runWithServices = Effect.runPromiseWith(
+            yield* Effect.context<never>(),
+          )
           let outcome: string | undefined
           // Run the competing store after the final version check, before the real rename.
           vi.mocked(rename).mockImplementationOnce(async (from, to) => {
-            const result = await Effect.runPromise(Effect.result(competing))
+            const result = await runWithServices(Effect.result(competing))
             outcome =
               result._tag === "Failure"
                 ? result.failure.kind
@@ -277,7 +405,10 @@ describe("dynamic PolicyStore", () => {
           assert.strictEqual(outcome, "conflict")
           assert.strictEqual(saved.origin, "project")
           assert.strictEqual(yield* fs.readFileString(project), source)
-          assert.strictEqual((yield* peer.current).version, expectedVersion)
+          assert.strictEqual(
+            (yield* PolicyStore.refresh(peer)).version,
+            expectedVersion,
+          )
           assert.strictEqual((yield* competing).origin, "user")
         }).pipe(Effect.scoped, provide),
       60_000,
@@ -290,7 +421,7 @@ describe("dynamic PolicyStore", () => {
       Effect.gen(function* () {
         const { fs, store, project, user } = yield* setup
         yield* fs.writeFileString(user, source)
-        const expectedVersion = (yield* store.current).version
+        const expectedVersion = (yield* PolicyStore.refresh(store)).version
         const attempt = store.replace({ source: strict, expectedVersion })
         const lock = project + ".lock"
         yield* fs.makeDirectory(lock)
@@ -298,11 +429,17 @@ describe("dynamic PolicyStore", () => {
         assert.isTrue(yield* fs.exists(lock))
         yield* fs.remove(lock, { recursive: true })
         yield* fs.symlink(user, project)
-        assert.include((yield* store.current).issues.join(" "), "unsafe")
+        assert.include(
+          (yield* PolicyStore.refresh(store)).issues.join(" "),
+          "unsafe",
+        )
         assert.strictEqual((yield* Effect.flip(attempt)).kind, "conflict")
         yield* fs.remove(dirname(project), { recursive: true })
         yield* fs.symlink(dirname(user), dirname(project))
-        assert.include((yield* store.current).issues.join(" "), "unsafe")
+        assert.include(
+          (yield* PolicyStore.refresh(store)).issues.join(" "),
+          "unsafe",
+        )
         assert.strictEqual((yield* Effect.flip(attempt)).kind, "conflict")
         assert.strictEqual(yield* fs.readFileString(user), source)
         assert.deepStrictEqual(yield* fs.readDirectory(dirname(user)), [

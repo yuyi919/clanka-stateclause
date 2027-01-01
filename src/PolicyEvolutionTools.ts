@@ -16,6 +16,7 @@ import {
 import {
   maxSourceLength,
   StateClauseRuntime,
+  Simulation,
 } from "./stateclause/StateClauseRuntime.ts"
 import { tripIntervalSamples } from "./stateclause/TripAnalysis.ts"
 
@@ -54,23 +55,6 @@ const replayOptions = {
   actors: Schema.optionalKey(Schema.JsonObject),
 }
 const Steps = Schema.Array(Schema.JsonObject).check(Schema.isMaxLength(256))
-const Replay = Schema.Struct({
-  ok: Schema.Boolean,
-  machineName: Schema.NullOr(Schema.String),
-  trace: Schema.Array(
-    Schema.Struct({ state: Schema.Json, calls: Schema.Array(Schema.String) }),
-  ),
-  diagnostics: Schema.Array(Schema.JsonObject),
-  error: Schema.optional(
-    Schema.Struct({
-      code: Schema.String,
-      message: Schema.String,
-      step: Schema.optional(Schema.Int),
-    }),
-  ),
-  divergence: Schema.optional(Schema.JsonObject),
-})
-
 const SafetyTrace = Schema.Array(
   Schema.Struct({ state: Schema.String, calls: Schema.Array(Schema.String) }),
 )
@@ -131,7 +115,7 @@ export const PolicyEvolutionTools = Toolkit.make(
     description:
       "Replay up to 256 {event} or {advanceMs} steps offline. Defaults to the active source. No host tools run.",
     parameters: Schema.Struct({ ...replayOptions, steps: Steps }),
-    success: Replay,
+    success: Simulation,
     failure: PolicyError,
   }),
   Tool.make("test_sc", {
@@ -142,7 +126,7 @@ export const PolicyEvolutionTools = Toolkit.make(
       initial: Schema.optionalKey(Schema.JsonObject),
       steps: Schema.optionalKey(Steps),
     }),
-    success: Replay,
+    success: Simulation,
     failure: PolicyError,
   }),
   Tool.make("propose_policy_patch", {
@@ -180,11 +164,22 @@ const regression = {
   machine: "ToolPolicy",
   initial: ready,
   steps: [
-    { event: high, expected: { state: "Denied", calls: [] } },
+    {
+      event: high,
+      expected: {
+        state: "Denied",
+        calls: [],
+        rules: [{ ruleset: "route", value: "deny" }],
+      },
+    },
     { event: { type: "RESET" }, expected: ready },
     {
       event: { type: "FAILURE", consecutive: 3 },
-      expected: { state: "Cooling", calls: [] },
+      expected: {
+        state: "Cooling",
+        calls: [],
+        rules: [{ ruleset: "trip", value: true }],
+      },
     },
   ],
 }
@@ -232,8 +227,8 @@ function highRiskTools(source: string) {
   return names
 }
 
-// A machine can hard-code the expected states and ignore route/trip. Check
-// the same compiled rules the dispatcher consults as well as the MCP replay.
+// Require actual rule observations in the replay so hard-coded safety states
+// cannot stand in for the public route and trip rules.
 const verify = Effect.fnUntraced(function* (
   runtime: StateClauseRuntime["Service"],
   source: string,
@@ -248,14 +243,20 @@ const verify = Effect.fnUntraced(function* (
   }
   const compiled = yield* runtime.compile(source)
   const report = yield* runtime.test({ source, ...regression })
-  const expected = [ready, ...regression.steps.map((step) => step.expected)]
+  const expected = [
+    ready,
+    ...regression.steps.map(({ expected: { state, calls } }) => ({
+      state,
+      calls,
+    })),
+  ]
   if (
     !report.ok ||
     report.machineName !== regression.machine ||
     !isDeepStrictEqual(report.trace, expected)
   ) {
     return yield* unsafe(
-      "test_sc requires Ready → Denied on a high-risk request, then Ready → Cooling on failure 3.",
+      "test_sc requires route to deny a high-risk request and trip to enter Cooling on failure 3.",
     )
   }
   const tools = highRiskTools(source)
@@ -332,7 +333,7 @@ const checkBase = Effect.fnUntraced(function* (
   store: PolicyStore["Service"],
   { base, evidence }: Proposal,
 ) {
-  const current = yield* store.current
+  const current = yield* PolicyStore.refresh(store)
   if (
     base.source !== current.source ||
     base.version !== current.version ||
@@ -360,7 +361,7 @@ export const layer = <R = never>({
       const pending = yield* Ref.make<Proposal | undefined>(undefined)
       return PolicyEvolutionTools.of({
         validate_sc: Effect.fnUntraced(function* ({ source }) {
-          const current = yield* store.current
+          const current = yield* PolicyStore.refresh(store)
           const checked = source ?? current.source
           return {
             source: checked,
@@ -374,11 +375,13 @@ export const layer = <R = never>({
         simulate_sc: Effect.fnUntraced(function* (scenario) {
           return yield* runtime.simulate({
             ...scenario,
-            source: scenario.source ?? (yield* store.current).source,
+            source:
+              scenario.source ?? (yield* PolicyStore.refresh(store)).source,
           })
         }),
         test_sc: Effect.fnUntraced(function* (scenario) {
-          const source = scenario.source ?? (yield* store.current).source
+          const source =
+            scenario.source ?? (yield* PolicyStore.refresh(store)).source
           if (!scenario.steps && !scenario.initial)
             return yield* verify(runtime, source)
           if (!scenario.steps || !scenario.initial) {
@@ -400,7 +403,7 @@ export const layer = <R = never>({
           after,
         }) {
           // A custom store may refresh its snapshot object in place.
-          const current = { ...(yield* store.current) }
+          const current = { ...(yield* PolicyStore.refresh(store)) }
           if (version !== current.version) return yield* conflict()
           const offset = current.source.indexOf(before)
           if (
