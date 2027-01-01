@@ -18,7 +18,6 @@ import {
   StateClauseRuntime,
   Simulation,
 } from "./stateclause/StateClauseRuntime.ts"
-import { tripIntervalSamples } from "./stateclause/TripAnalysis.ts"
 
 // Reject unpaired surrogates before UTF-8 persistence could change the
 // reviewed text into a different policy.
@@ -268,6 +267,9 @@ const verify = Effect.fnUntraced(function* (
       }
     }
   }
+  const { tripIntervalSamples } = yield* Effect.promise(
+    () => import("./stateclause/TripAnalysis.ts"),
+  )
   const tripCounts = tripIntervalSamples(source, 3)
   if (!tripCounts) {
     return yield* unsafe(

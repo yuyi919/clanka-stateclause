@@ -40,6 +40,7 @@ import type * as AgentOutput from "./AgentOutput.ts"
 import * as Compaction from "./Compaction.ts"
 import * as Image from "./Image.ts"
 import * as McpServers from "./McpServers.ts"
+import * as PolicySession from "./PolicySession.ts"
 
 /**
  * @since 1.0.0
@@ -57,6 +58,8 @@ export type ModelServices =
  */
 export interface Options<RAgent, RModel> {
   readonly version: string
+  /** Host policy shared by MCP and the session executor. Defaults to strict. */
+  readonly policy?: PolicySession.Options
   /**
    * Model id used when a client does not select one. Model ids are opaque to
    * the server and resolved with `makeModel`.
@@ -567,14 +570,23 @@ export const make = Effect.fnUntraced(function* <RAgent, RModel>(
     mcpServers: ReadonlyArray<typeof McpServer.Type>,
   ) {
     const sessionScope = yield* Scope.fork(scope)
-    let makeAgent = options.makeAgent(record.cwd)
+    const policy = yield* Layer.buildWithScope(
+      PolicySession.layer(record.cwd, options.policy),
+      sessionScope,
+    )
+    let makeAgent = options
+      .makeAgent(record.cwd)
+      .pipe(Effect.provideContext(policy))
     let mcpFailures: string | undefined
     // Never stored: the servers come with every request that opens the
     // session, and their URLs can carry tokens.
     if (mcpServers.length > 0) {
       const entries = yield* mcpServerEntries(mcpServers, record.cwd)
       const servers = Context.get(
-        yield* Layer.buildWithScope(McpServers.layer(entries), sessionScope),
+        yield* Layer.buildWithScope(
+          McpServers.layer(entries),
+          sessionScope,
+        ).pipe(Effect.provideContext(policy)),
         McpServers.McpServers,
       )
       const failures = Object.entries(yield* servers.status).flatMap(

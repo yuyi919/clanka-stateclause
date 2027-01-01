@@ -22,7 +22,9 @@ import * as ModelLayer from "./ModelLayer.ts"
 import * as ModelsRepo from "./ModelsRepo.ts"
 import * as OpenAiCompat from "./OpenAiCompat.ts"
 import * as DynamicPolicy from "./PolicyStore.ts"
-import { PolicyStore } from "./stateclause/Policy.ts"
+import * as PolicySession from "./PolicySession.ts"
+import * as PolicyTerminal from "./PolicyTerminal.ts"
+import { PolicyMode, PolicyStore } from "./stateclause/Policy.ts"
 import { StateClauseRuntime } from "./stateclause/StateClauseRuntime.ts"
 import * as Stream from "effect/Stream"
 import * as Stdio from "effect/Stdio"
@@ -382,11 +384,20 @@ const acpModel = Flag.String("model").pipe(
   }),
 )
 
-// kiro launchers pass it to every `acp` run; clanka has no tool permissions to
-// skip.
+const policyMode = Flag.Literals("policy-mode", PolicyMode.literals).pipe(
+  Flag.withDescription(
+    "Tool policy (strict by default, or CLANKA_POLICY_MODE). Policy files remain reserved in all modes.",
+  ),
+  Flag.withFallbackConfig(
+    Config.schema(PolicyMode, "CLANKA_POLICY_MODE").pipe(
+      Config.withDefault(PolicySession.defaultMode),
+    ),
+  ),
+)
+
 const trustAllTools = Flag.Boolean("trust-all-tools").pipe(
   Flag.withDescription(
-    "Accepted for kiro-cli compatibility. Has no effect: clanka runs every tool call without asking.",
+    "Accepted for kiro-cli compatibility. Does not grant approval or override --policy-mode.",
   ),
   Flag.withDefault(false),
 )
@@ -397,8 +408,7 @@ const reasoning = Config.schema(Acp.ThoughtLevel, "CLANKA_REASONING").pipe(
   Config.withDefault("medium"),
 )
 
-// The policy commands are local file operations. Keep the model cache, provider
-// configuration and interactive authentication out of their execution path.
+// Keep the model cache and interactive provider setup out of offline commands.
 const AgentServices = Layer.mergeAll(
   ModelsRepo.ModelsRepo.layerModelsDev().pipe(
     Layer.provideMerge([Kvs, HttpClientLive]),
@@ -408,13 +418,108 @@ const AgentServices = Layer.mergeAll(
   AuthCodeHandler.layerPrompt.pipe(Layer.provide(NodeServices.layer)),
 )
 
+const agentFlags = {
+  provider,
+  model,
+  fast,
+  prompt,
+  compaction,
+  compactionThreshold,
+  summarizerModel,
+  apiKey,
+  apiUrl,
+}
+type AgentFlags = Command.Command.Config.Infer<typeof agentFlags>
+
+const agentConfig = (flags: AgentFlags) =>
+  Layer.mergeAll(
+    Agent.ConversationMode.layer(Option.isNone(flags.prompt)),
+    compactionConfig(flags),
+    openAiCompatModels(flags),
+  )
+
+const runAgent = Effect.fnUntraced(function* (
+  flags: AgentFlags,
+  subagentModel?: Option.Option<ModelLayer.ModelSpec>,
+) {
+  const stdio = yield* Stdio.Stdio
+  const OutputFormatter = yield* Effect.promise(
+    () => import("./OutputFormatter.ts"),
+  )
+  const { model, effort } = yield* Option.match(flags.model, {
+    onSome: (selected) => Effect.succeed(ModelLayer.parseModel(selected)),
+    onNone: () => selectModel(flags.provider),
+  })
+  const Model = ModelLayer.make(
+    flags.provider,
+    model,
+    effort,
+    {
+      apiKey: Option.getOrUndefined(flags.apiKey),
+      apiUrl: Option.getOrUndefined(flags.apiUrl),
+    },
+    flags.fast,
+    auxiliaryModels({
+      subagentModel: subagentModel ?? Option.none(),
+      summarizerModel: flags.summarizerModel,
+    }),
+  )
+  const agent = yield* Agent.Agent
+  const send = (input: string, interactive: boolean) =>
+    pipe(
+      agent.send({ prompt: input }),
+      Stream.unwrap,
+      OutputFormatter.pretty(interactive ? { outputTruncation: 20 } : {}),
+      Stream.run(stdio.stdout()),
+    )
+  return yield* Effect.gen(function* () {
+    if (Option.isSome(flags.prompt))
+      return yield* send(flags.prompt.value, false)
+    const servers = yield* Effect.serviceOption(McpServers.McpServers)
+    if (Option.isSome(servers)) {
+      const status = yield* servers.value.status
+      if (Object.keys(status).length > 0) console.log(mcpSummary(status))
+    }
+    while (true) {
+      const input = yield* Prompt.String({ message: ">" })
+      yield* send(input, true)
+      console.log("")
+    }
+  }).pipe(Effect.provide(Model))
+})
+
+const evolve = Command.make("evolve", agentFlags).pipe(
+  Command.withDescription(
+    "Review policy changes in a separate Agent with five policy tools. Applying requires a human at the terminal.",
+  ),
+  Command.withHandler(
+    Effect.fnUntraced(function* (flags) {
+      const PolicyAgent = yield* Effect.promise(
+        () => import("./PolicyAgent.ts"),
+      )
+      const terminal = yield* PolicyTerminal.make
+      return yield* runAgent(flags).pipe(
+        Effect.provide(
+          PolicyAgent.layer({
+            directory: process.cwd(),
+            ...(terminal && { confirm: terminal.confirm }),
+          }),
+        ),
+      )
+    }),
+  ),
+  Command.provide((flags) => agentConfig(flags)),
+  Command.provide(AgentServices),
+)
+
 const currentPolicy = PolicyStore.use((store) => store.current)
 
 const policy = Command.make("policy").pipe(
   Command.withDescription(
-    "Inspect and validate local StateClause tool policies offline",
+    "Inspect or validate StateClause policies offline, or start a restricted review Agent",
   ),
   Command.withSubcommands([
+    evolve,
     Command.make("status", {}, () =>
       Effect.gen(function* () {
         const { origin, version, revision, issues } = yield* currentPolicy
@@ -480,6 +585,7 @@ const acp = Command.make("acp", {
   model: acpModel,
   fetch,
   trustAllTools,
+  policyMode,
   fast,
   compaction,
   compactionThreshold,
@@ -497,6 +603,7 @@ const acp = Command.make("acp", {
       const defaultThoughtLevel = yield* reasoning
       return yield* Acp.runStdio({
         version,
+        policy: { mode: flags.policyMode },
         defaultModel: model.model,
         defaultThoughtLevel: Option.getOrElse(
           model.thoughtLevel,
@@ -548,106 +655,42 @@ const acp = Command.make("acp", {
 )
 
 Command.make("clanka", {
-  provider,
+  ...agentFlags,
+  policyMode,
   fetch,
-  model,
-  fast,
-  prompt,
-  compaction,
-  compactionThreshold,
   subagentModel,
-  summarizerModel,
-  apiKey,
-  apiUrl,
   mcp,
   mcpConfig,
 }).pipe(
   Command.withHandler(
-    Effect.fnUntraced(function* ({
-      provider,
-      model: modelRaw,
-      fast,
-      prompt: nonInteractivePrompt,
-      apiKey,
-      apiUrl,
-      mcp,
-      mcpConfig,
-      ...flags
-    }) {
-      const stdio = yield* Stdio.Stdio
-      const mcpServers = yield* McpConfig.load({
-        cwd: process.cwd(),
-        files: mcpConfig,
-        enabled: mcp,
+    Effect.fnUntraced(function* (flags) {
+      const directory = process.cwd()
+      const terminal = Option.isNone(flags.prompt)
+        ? yield* PolicyTerminal.make
+        : undefined
+      const session = PolicySession.layer(directory, {
+        mode: flags.policyMode,
+        ...(terminal && { approve: terminal.approve }),
       })
-      const OutputFormatter = yield* Effect.promise(
-        () => import("./OutputFormatter.ts"),
-      )
-      const { model, effort } = yield* Option.match(modelRaw, {
-        onSome: (selected) => Effect.succeed(ModelLayer.parseModel(selected)),
-        onNone: () => selectModel(provider),
+      const servers = yield* McpConfig.load({
+        cwd: directory,
+        files: flags.mcpConfig,
+        enabled: flags.mcp,
       })
-      const Model = ModelLayer.make(
-        provider,
-        model,
-        effort,
-        {
-          apiKey: Option.getOrUndefined(apiKey),
-          apiUrl: Option.getOrUndefined(apiUrl),
-        },
-        fast,
-        auxiliaryModels(flags),
-      )
-
-      return yield* Effect.gen(function* () {
-        const agent = yield* Agent.Agent
-
-        if (Option.isSome(nonInteractivePrompt)) {
-          return yield* pipe(
-            agent.send({ prompt: nonInteractivePrompt.value }),
-            Stream.unwrap,
-            OutputFormatter.pretty(),
-            Stream.run(stdio.stdout()),
-          )
-        }
-
-        if (Object.keys(mcpServers).length > 0) {
-          const servers = yield* McpServers.McpServers
-          console.log(mcpSummary(yield* servers.status))
-        }
-
-        while (true) {
-          const prompt = yield* Prompt.String({
-            message: ">",
-          })
-
-          yield* pipe(
-            agent.send({ prompt }),
-            Stream.unwrap,
-            OutputFormatter.pretty({ outputTruncation: 20 }),
-            Stream.run(stdio.stdout()),
-          )
-
-          console.log("")
-        }
-      }).pipe(
-        Effect.provide([
+      return yield* runAgent(flags, flags.subagentModel).pipe(
+        Effect.provide(
           Agent.layerLocal({
-            directory: process.cwd(),
+            directory,
             excludeTools: flags.fetch ? [] : ["fetch"],
-          }).pipe(Layer.provideMerge(McpServers.layer(mcpServers))),
-          Model,
-        ]),
+          }).pipe(
+            Layer.provideMerge(McpServers.layer(servers)),
+            Layer.provide(session),
+          ),
+        ),
       )
     }),
   ),
-  Command.provide(({ prompt, ...flags }) =>
-    Layer.mergeAll(
-      Agent.ConversationMode.layer(Option.isNone(prompt)),
-      compactionConfig(flags),
-      openAiCompatModels(flags),
-    ),
-  ),
+  Command.provide((flags) => agentConfig(flags)),
   Command.provide(AgentServices),
   Command.withSubcommands([acp, policy]),
   Command.withGlobalFlags([ReportedVersion]),
