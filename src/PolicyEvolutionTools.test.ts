@@ -21,7 +21,10 @@ import {
   type PolicySnapshot,
   PolicyStore,
 } from "./stateclause/Policy.ts"
-import { StateClauseRuntime } from "./stateclause/StateClauseRuntime.ts"
+import {
+  Simulation,
+  StateClauseRuntime,
+} from "./stateclause/StateClauseRuntime.ts"
 
 const readOnly = layer().pipe(
   Layer.provide([PolicyStore.defaults, StateClauseRuntime.layer]),
@@ -61,6 +64,11 @@ describe("policy evolution tools", () => {
         assert.isFalse(draft.active)
         assert.isFalse(draft.ok)
         assert.isNotEmpty(draft.diagnostics)
+        const incompatible = yield* call("validate_sc", {
+          source: current.source.replace("origin: string", "origin: number"),
+        })
+        assert.isFalse(incompatible.ok)
+        assert.isNotEmpty(incompatible.diagnostics)
         assert.strictEqual(
           (yield* call("validate_sc", {})).source,
           current.source,
@@ -72,6 +80,13 @@ describe("policy evolution tools", () => {
         assert.deepStrictEqual(replay.trace, [
           initial,
           { state: "Cooling", calls: [] },
+        ])
+        const detailed = yield* call("simulate_sc", {
+          steps: [{ event }],
+          traceRules: true,
+        })
+        assert.deepStrictEqual(detailed.trace[1]?.rules, [
+          { ruleset: "trip", value: true },
         ])
         const failed = yield* call("test_sc", {
           source: current.source,
@@ -329,9 +344,7 @@ describe("mandatory policy checks", () => {
   )
 })
 
-const observation = Schema.decodeUnknownSync(
-  Schema.Struct({ state: Schema.String, calls: Schema.Array(Schema.String) }),
-)
+const observations = Schema.decodeUnknownSync(Simulation.fields.trace)
 
 // Isolate timing, failure and concurrency cases from the real compiler and
 // in-process replays above. The toolkit still decodes and encodes every call.
@@ -361,10 +374,7 @@ const fixture = Effect.fnUntraced(function* (
       Effect.sync(() => ({
         ok: !(++tests === 2 && options.rejectSecondCheck),
         machineName: "ToolPolicy",
-        trace: [
-          observation(initial),
-          ...steps.map((step) => observation(step.expected)),
-        ],
+        trace: observations([initial, ...steps.map((step) => step.expected)]),
         diagnostics: [],
       })),
     simulate: () => Effect.die("unexpected simulation"),

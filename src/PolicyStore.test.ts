@@ -203,6 +203,10 @@ describe("dynamic PolicyStore", () => {
           [source.replace("origin: string", "origin: number"), "contract"],
           [source.replaceAll("route", "reroute"), "contract"],
           [source.replaceAll("trip", "retry"), "contract"],
+          [
+            source.replace("on RESET -> Ready", "on RESET -> Denied"),
+            "contract",
+          ],
           [" ".repeat(3 * maxSourceLength + 1), "invalid"],
         ] as const) {
           yield* fs.writeFileString(project, candidate)

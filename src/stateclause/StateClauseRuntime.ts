@@ -17,6 +17,7 @@ export interface Scenario {
   readonly guards?: Schema.JsonObject
   readonly delays?: Schema.JsonObject
   readonly actors?: Schema.JsonObject
+  readonly traceRules?: boolean
 }
 
 export const Simulation = Schema.Struct({
@@ -26,6 +27,15 @@ export const Simulation = Schema.Struct({
     Schema.Struct({
       state: Schema.Json,
       calls: Schema.Array(Schema.String),
+      rules: Schema.optionalKey(
+        Schema.Array(
+          Schema.Struct({
+            ruleset: Schema.String,
+            value: Schema.Json,
+            undefinedPaths: Schema.optionalKey(Schema.Array(Schema.String)),
+          }),
+        ),
+      ),
     }),
   ),
   diagnostics: Schema.Array(Schema.JsonObject),
@@ -71,8 +81,13 @@ const parse = <A>(
     catch: error("invalid"),
   })
 
-const validate = (source: string) =>
-  parse(source, (compiler) => compiler.validateStatechartSource(source))
+const validate = (source: string, target: "document" | "policy" = "document") =>
+  parse(source, (compiler) =>
+    compiler.validateStatechartSource(
+      source,
+      target === "policy" ? { contract } : undefined,
+    ),
+  )
 
 const total = {
   strategy: "first",
@@ -178,9 +193,7 @@ const replay = (check: boolean, scenario: Scenario) =>
 export class StateClauseRuntime extends Context.Service<
   StateClauseRuntime,
   {
-    readonly validate: (
-      source: string,
-    ) => Effect.Effect<Compiler.ValidateSourceReport, PolicyError>
+    readonly validate: typeof validate
     readonly compile: (
       source: string,
     ) => Effect.Effect<CompiledPolicy, PolicyError>

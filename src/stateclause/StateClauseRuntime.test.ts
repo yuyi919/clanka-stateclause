@@ -24,6 +24,7 @@ describe("StateClauseRuntime", () => {
         const failure = { type: "FAILURE", consecutive: 1 }
         const report = yield* runtime.simulate({
           source: edited,
+          traceRules: true,
           steps: [
             { event: { ...request } },
             { event: { type: "RESET" } },
@@ -34,7 +35,14 @@ describe("StateClauseRuntime", () => {
           report.trace.map((step) => step.state),
           ["Ready", "Denied", "Ready", "Cooling"],
         )
-        assert.strictEqual((yield* policy.route(request)).verdict, "deny")
+        assert.deepStrictEqual(report.trace[1]?.rules, [
+          { ruleset: "route", value: "allow" },
+        ])
+        const decision = yield* policy.route(request)
+        assert.strictEqual(decision.verdict, "deny")
+        assert.deepStrictEqual(decision.ruleIds, [
+          "ToolPolicy.Ready.REQUEST->Denied",
+        ])
         assert.isTrue(yield* policy.trip(1))
         assert.isTrue(yield* policy.trip(1))
         assert.strictEqual((yield* policy.route(request)).verdict, "deny")
@@ -57,6 +65,8 @@ describe("StateClauseRuntime", () => {
           source.replace("initial Ready", "initial Denied"),
           source.replace("events {", "events { EXTRA"),
           source.replace("events {", "context { n: number = 0 } events {"),
+          source.replace("on RESET -> Ready", "on RESET -> Denied"),
+          source.replaceAll("Allowed", "NotAVerdict"),
         ]) {
           assert.isTrue((yield* runtime.validate(candidate)).ok)
           assert.strictEqual(
@@ -164,6 +174,49 @@ describe("StateClauseRuntime", () => {
         )
         assert.strictEqual(long.kind, "invalid")
       }).pipe(Effect.provide([PolicyStore.defaults, StateClauseRuntime.layer])),
+  )
+
+  it.live(
+    "isolates concurrently validated, compiled and replayed documents",
+    () =>
+      Effect.gen(function* () {
+        const runtime = yield* StateClauseRuntime
+        const scenarios = Array.from({ length: 12 }, (_, i) => {
+          const live = i % 2 === 0
+          const draft = live
+            ? source
+            : source.replace('"allow" => Allowed', '"allow" => Denied')
+          return Effect.gen(function* () {
+            const initial = { state: "Ready", calls: [] }
+            const expected = { state: live ? "Allowed" : "Denied", calls: [] }
+            const [checked, compiled, simulated, tested] = yield* Effect.all(
+              [
+                runtime.validate(draft),
+                runtime.compile(draft),
+                runtime.simulate({
+                  source: draft,
+                  steps: [{ event: { ...request } }],
+                }),
+                runtime.test({
+                  source: draft,
+                  initial,
+                  steps: [{ event: { ...request }, expected }],
+                }),
+              ],
+              { concurrency: "unbounded" },
+            )
+            assert.isTrue(checked.ok)
+            assert.strictEqual(
+              (yield* compiled.route(request)).verdict,
+              live ? "allow" : "deny",
+            )
+            assert.deepStrictEqual(simulated.trace, [initial, expected])
+            assert.isTrue(tested.ok)
+          })
+        })
+        yield* Effect.all(scenarios, { concurrency: "unbounded" })
+      }).pipe(Effect.provide(StateClauseRuntime.layer)),
+    30_000,
   )
 
   it.live(

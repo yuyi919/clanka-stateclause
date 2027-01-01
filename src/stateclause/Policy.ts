@@ -91,35 +91,61 @@ export function machinePolicy(
     if (effects.length || next.status !== "active") throw invalid()
     if (next.value !== "Ready") {
       const [reset, actions] = transition(machine, next, { type: "RESET" })
-      if (reset.value !== "Ready" || actions.length) throw invalid()
+      if (
+        reset.value !== "Ready" ||
+        reset.status !== "active" ||
+        actions.length
+      )
+        throw invalid()
     }
     return next.value
   }
-  function route(event: PolicyRequest): PolicyDecision {
+  function requestState(event: PolicyRequest) {
     const state = step(event)
+    if (state !== "Allowed" && state !== "Pending" && state !== "Denied")
+      throw invalid()
+    return state
+  }
+  function route(event: PolicyRequest): PolicyDecision {
+    const state = requestState(event)
     const verdict =
-      state === "Allowed"
-        ? "allow"
-        : state === "Pending"
-          ? "approval"
-          : state === "Denied"
-            ? "deny"
-            : undefined
-    if (!verdict) throw invalid()
+      state === "Allowed" ? "allow" : state === "Pending" ? "approval" : "deny"
     // LiveMachine does not expose matched arms on transitions. The rules
     // bundle supplies audit evidence only. Never let it choose the verdict
     // or attribute a graph override to an arm with a different result.
-    const result = trace(event)
-    const ruleIds =
-      result.value === verdict
-        ? result.matchedArms.map((arm) => arm.ruleId)
-        : [`ToolPolicy.Ready.REQUEST->${state}`]
-    return { verdict, ruleIds }
+    try {
+      const result = trace(event)
+      if (result.value === verdict && result.matchedArms.length)
+        return { verdict, ruleIds: result.matchedArms.map((arm) => arm.ruleId) }
+    } catch {
+      // A graph may skip a rule entirely. Audit the observed transition.
+    }
+    return { verdict, ruleIds: [`ToolPolicy.Ready.REQUEST->${state}`] }
   }
   function trip(consecutive: number) {
     const state = step({ type: "FAILURE", consecutive })
     if (state !== "Ready" && state !== "Cooling") throw invalid()
     return state === "Cooling"
+  }
+  // Check the state protocol before replacing the last good snapshot. These
+  // probes constrain shapes and RESET, never the policy's choice of verdict.
+  // The same checks still run on every actual event, including custom names.
+  try {
+    for (const [tool, risk] of [
+      ["readFile", "low"],
+      ["writeFile", "medium"],
+      ["bash", "high"],
+    ] as const) {
+      requestState({ type: "REQUEST", tool, origin: "builtin", risk })
+    }
+    trip(1)
+    trip(3)
+  } catch {
+    throw new PolicyError({
+      kind: "contract",
+      message:
+        "Expected effect-free ToolPolicy decisions with RESET returning to Ready",
+    })
   }
   return Object.freeze({
     route: (event: PolicyRequest) =>

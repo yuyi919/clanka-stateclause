@@ -52,6 +52,7 @@ const replayOptions = {
   guards: Schema.optionalKey(Schema.JsonObject),
   delays: Schema.optionalKey(Schema.JsonObject),
   actors: Schema.optionalKey(Schema.JsonObject),
+  traceRules: Schema.optionalKey(Schema.Boolean),
 }
 const Steps = Schema.Array(Schema.JsonObject).check(Schema.isMaxLength(256))
 const SafetyTrace = Schema.Array(
@@ -112,7 +113,7 @@ export const PolicyEvolutionTools = Toolkit.make(
   }),
   Tool.make("simulate_sc", {
     description:
-      "Replay up to 256 {event} or {advanceMs} steps offline. Defaults to the active source. No host tools run.",
+      "Replay up to 256 {event} or {advanceMs} steps offline. Set traceRules to include observed rule values. Defaults to the active source. No host tools run.",
     parameters: Schema.Struct({ ...replayOptions, steps: Steps }),
     success: Simulation,
     failure: PolicyError,
@@ -277,10 +278,7 @@ const verify = Effect.fnUntraced(function* (
       size = Math.max(2, Math.floor(batch.length / 2))
       continue
     }
-    const expected = [
-      ready,
-      ...steps.map(({ expected: { state, calls } }) => ({ state, calls })),
-    ]
+    const expected = [ready, ...steps.map((step) => step.expected)]
     if (
       !report.ok ||
       report.machineName !== "ToolPolicy" ||
@@ -387,7 +385,7 @@ export const layer = <R = never>({
             version: current.version,
             origin: current.origin,
             revision: current.revision,
-            ...(yield* runtime.validate(checked)),
+            ...(yield* runtime.validate(checked, "policy")),
           }
         }),
         simulate_sc: Effect.fnUntraced(function* (scenario) {
