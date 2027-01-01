@@ -1,11 +1,11 @@
 ---
 id: TASK-2
 title: WT-1 Model background compaction
-status: In Progress
+status: Done
 assignee:
   - '@codex'
 created_date: '2026-12-30T18:50:07Z'
-updated_date: '2026-12-30T19:30:09Z'
+updated_date: '2027-01-01T16:59:19Z'
 labels: []
 dependencies:
   - TASK-1
@@ -28,7 +28,7 @@ Compaction work may outlive a turn and interact with overflow recovery. The curr
 
 ## Definition of Done
 <!-- DOD:BEGIN -->
-- [ ] #1 Run check, the full suite and drift check. Record independent review and public-entry validation.
+- [x] #1 Run check, the full suite and drift check. Record independent review and public-entry validation.
 <!-- DOD:END -->
 
 ## Implementation Plan
@@ -49,4 +49,12 @@ Compaction work may outlive a turn and interact with overflow recovery. The curr
 Node 26.15.0 with pnpm 10.28.0 and Effect 4.1.3 passed pnpm build. The offline clanka SDK example emitted summarize -> 413 -> retry recovered and one threshold progress pair. Two cross-send SDK probes reused a detached summary on an extended history and forced a fresh summary for a replaced history. Neither used a provider account.
 
 Verification at 7c877ea on Node 26.15.0, pnpm 10.28.0 and Vitest 5.1.0 passed pnpm check (three generated files matched), then pnpm test (44 files, 703 passed, one inherited TODO, no failures). Existing Agent and Compaction assertions are unchanged. The deterministic runs verify 4/8/16-round backoff and saturation, stale and cancelled work, 413 preemption, a two-timeout budget and balanced progress. Independent phase 2 review and public-entry validation remain open.
+
+Phase 3 independently reviewed the incoming WT-1 changes and the recovery repair. Rechecked 70e197d in isolation (706 passed). The built SDK reproduced 413 recovery with one progress pair. See docs/reviews/wt-1.md and docs/reviews/phase-3.md.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+The per-history lifecycle coordinates retries, cancellation and prompt replacement. The integrated check, drift, full serial suite and build passed. The offline public example used a scripted model.
+<!-- SECTION:FINAL_SUMMARY:END -->

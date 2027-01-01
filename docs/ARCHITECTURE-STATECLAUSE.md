@@ -20,12 +20,12 @@ worktree only needs the local archive, its lockfile and these commands.
 ```sh
 pnpm install --frozen-lockfile
 pnpm check
-pnpm test
+VITEST_MAX_WORKERS=1 pnpm test
 pnpm build
 ```
 
 The submodule is pinned at
-`0c891ecf3b6c89c4de4c59ce74bd9685a8e3174b`. To verify the archive from
+`be708637057201d99315f7e4a7c08ce09bf9c8f4`. To verify the archive from
 source, initialize the submodule and run the following commands.
 
 ```sh
@@ -33,9 +33,17 @@ git submodule update --init vendor/stateclause
 pnpm sync:stateclause --check
 ```
 
+With both package caches populated, `pnpm sync:stateclause --check --offline`
+regenerates the archive and compares its bytes without fetching packages.
+The SHA-256 at this pin is
+`afa95e81486ba6d41798083cacbdf17429f1876974f1353b169a40e1d8b10d7f`.
+A host build can use `pnpm install --offline --frozen-lockfile` without
+an initialized submodule. The initial npm and pnpm cache fills require
+registry access or a prepared dependency store.
+
 The sync script checks the gitlink and the clean checkout, then uses npm
 exec to run the Node and pnpm versions declared by StateClause inside that
-checkout. Its own frozen workspace installs only the root and compiler
+checkout (Node 26.15.0 and pnpm 12.29.0). Its own frozen workspace installs only the root and compiler
 projects. Vite+ builds the compiler, and pnpm pack resolves its catalog.
 A deliberate upgrade starts with a committed gitlink change. Run
 `pnpm sync:stateclause`, update the host lockfile with `pnpm install`, then
@@ -46,7 +54,7 @@ pins the archive integrity and XState 6.0.0-beta.14. The host retains
 Effect 4.1.3, TypeScript 7.0.2 and Vitest 5.1.0. Keep the vendor workspace
 out of host resolution, formatting and source compilation.
 
-## Ownership during parallel development
+## Integration history
 
 | Worktree and branch           | Owns                                                                                                                                             | Integration boundary                                                                                  |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
@@ -55,38 +63,47 @@ out of host resolution, formatting and source compilation.
 | WT-3 `feat/sc-dynamic-policy` | `src/PolicyStore.ts`, policy CLI and `src/cli.ts`, store and CLI tests                                                                           | Implements the shared PolicyStore tag. Retain the previous valid snapshot on errors.                  |
 | WT-4 `feat/sc-self-evolve`    | `src/PolicyEvolutionTools.ts`, related tests and `.agents/skills/stateclause-policy/`                                                            | Agent proposals use the same runtime and store as dispatch. Only the host may attest to confirmation. |
 
-Each branch owns its review record under `docs/reviews/wt-N.md` and its
-assigned Backlog card. The integrator owns the files in
-`src/stateclause/` outside the assigned generated machines, the dependency
-graph, CLI composition across branches, public exports, documentation and
-cross-feature tests. Merge in numeric order. Test the combined tree after
-every merge.
+[Phase 3 review](reviews/phase-3.md) lists each merge, its serial recheck
+and the corresponding review record. The public SDK exports the policy
+runtime, guard, session and review Agent. Keep shared contracts, generated
+artifacts and the dependency graph consistent across all entry points.
 
 ## Shared contracts
 
 - `pnpm gen:policies` validates the complete `policies/` module and emits
   TypeScript for XState v6. The generation step also embeds the editable
-  default source so the built CLI can run from another directory.
+  default source and a fallback copy of the project policy skill.
   `pnpm check:policies` compares a fresh generation byte for byte, including
   unexpected files. Edit the models and regenerate. The emitted code has no
   Effect adapter.
 - `StateClauseRuntime.layer` uses the compiler's public browser API for
-  validation, outlines and bounded evaluation. Offline simulation and
-  assertions use the compiler's local MCP stdio endpoint, with recorded
-  actions, virtual time and data-only inputs. They never dispatch host tools.
+  validation, host contracts and `loadLiveMachine`. The compiler owns
+  concurrent workspace access. `simulateStatechartSource` and
+  `testStatechartSource` replay data in process with recorded actions and
+  virtual time. No model, child process or real host tool is involved.
 - `policies/default.sc` defines the dynamic contract. A single self-contained
   `ToolPolicy` declares `REQUEST(tool: string, origin: string, risk: string)`,
   `FAILURE(consecutive: number)` and `RESET`. The total first rules are
   `route(event: REQUEST) -> "allow" | "approval" | "deny"` and
   `trip(event: FAILURE) -> boolean`. The host supplies no context or
   implementation slots. A document can be valid StateClause and still
-  violate this application contract.
+  violate this application contract. Both the generated default and the live
+  machine start each decision in `Ready`. A `REQUEST` must reach `Allowed`,
+  `Pending` or `Denied`. A `FAILURE` stays in `Ready` or reaches `Cooling`.
+  Non-ready outcomes must reset to `Ready` without effects. The session's
+  per-tool circuit owns failure counts and cooldown across calls.
 - `PolicyStore.current` supplies one snapshot containing its source, origin,
   opaque version, local revision, compiled policy and current diagnostics.
   A decision and its outcome use the same snapshot. Replacements specify
   `expectedVersion` and must fail on conflict. `PolicyStore.defaults` exposes
-  only the AOT rules and refuses writes.
-- `PolicyDecision` carries a verdict and matched rule identifiers.
+  only the generated machine and refuses writes. A file store discovers
+  policies once and publishes frozen snapshots on refresh. Readers take
+  the current pointer without acquiring a lock, reading or hashing a file.
+  Review uses `PolicyStore.refresh(store)` to reconcile before approval.
+  The store is the sole publication authority for disk-backed versions.
+- `PolicyDecision` carries the verdict selected by XState. An independent
+  lookup of matched rule IDs supplies audit evidence only. A missing or
+  inconsistent trace uses the observed transition ID instead.
   `AuditSink.record` takes an `AuditEvent` describing the operation, version,
   enforcement mode, state and outcome. Keep raw arguments, tokens, tool
   output and unrestricted error messages out of audit records.

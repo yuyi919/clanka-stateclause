@@ -1,11 +1,11 @@
 ---
 id: TASK-4
 title: WT-3 Load dynamic policy snapshots
-status: In Progress
+status: Done
 assignee:
   - '@codex'
 created_date: '2026-12-30T18:50:11Z'
-updated_date: '2026-12-30T19:34:46Z'
+updated_date: '2027-01-01T16:59:19Z'
 labels: []
 dependencies:
   - TASK-1
@@ -28,7 +28,7 @@ Users need to edit local policies without activating corrupt data or losing conc
 
 ## Definition of Done
 <!-- DOD:BEGIN -->
-- [ ] #1 Run check, the full suite and drift check. Record independent review and public-entry validation.
+- [x] #1 Run check, the full suite and drift check. Record independent review and public-entry validation.
 <!-- DOD:END -->
 
 ## Implementation Plan
@@ -51,4 +51,12 @@ Two independent Node processes submitted the same expectedVersion. One update wo
 The first full suite passed 693 tests with one inherited TODO. Three existing Acp MCP cases at src/Acp.test.ts lines 1593, 1681 and 1746 each hit the 5000 ms timeout during concurrent work. A serialized rerun uses the original configuration and timeouts.
 
 The serialized rerun on aee4dae passed pnpm check, including the two generated outputs, and pnpm test. All 45 test files passed with 696 tests and one inherited TODO. The three ACP cases passed unchanged. Independent review and public-entry validation remain open for phase 2.
+
+Reviewed WT-3 and rechecked d453774 (738 passed). Exercised the public SDK, CLI discovery, contract failure and three two-process writer races. See docs/reviews/wt-3.md and docs/reviews/phase-3.md.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Live transitions determine dispatch. Readers take an immutable snapshot while scoped refresh and version-checked publication handle edits. Check, drift, full serial suite and build passed. External writers must cooperate with the file locks.
+<!-- SECTION:FINAL_SUMMARY:END -->

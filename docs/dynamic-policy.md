@@ -1,7 +1,8 @@
 # Dynamic tool policies
 
-Run the policy commands from the project root. They work offline without a
-model, credentials, a model cache, or an MCP server. Clanka reads one complete
+Run `policy status`, `policy show` and `policy validate` from the project
+root. They work offline without a model, credentials, a model cache or an
+MCP server. The [review Agent](policy-evolution.md) requires a model. Clanka reads one complete
 StateClause document, in this order.
 
 1. `./.clanka/policy.sc` in the current directory, or the SDK's `directory`.
@@ -88,14 +89,32 @@ const inspect = Effect.gen(function* () {
 console.log(await Effect.runPromise(inspect.pipe(Effect.provide(policies))))
 ```
 
-Provide the layer once around a session. Every `yield* store.current` reads the
-files again, including changes that preserve timestamps. Use that snapshot for
-the entire operation and its outcome. The layer retains a verified policy for
-each origin it has used. A broken edit keeps that origin's last good source,
-compiled policy and version, and adds diagnostics. A cold process has no such
-history and falls through to the next valid origin. Deleting a file removes its
-override. A repair clears the issue on the next read. Revisions advance on
-effective version changes and restart in each store.
+Provide the layer once around a session. The initial discovery finishes
+before the layer is available. `yield* store.current` returns an immutable
+snapshot from memory, even during compilation or replacement. Keep that
+snapshot for the whole operation and its outcome.
+
+By default a scoped `watchFile` listener observes both names every 500 ms,
+including missing parents and atomic replacements. A one-element queue
+coalesces saves for 40 ms. A reconciliation after 30 seconds of inactivity
+also catches changes that preserve file size and timestamps. Closing the
+session releases its listeners. Use `watch: false` for one-shot commands.
+For an explicit freshness barrier, use
+`yield* StateClause.PolicyStore.refresh(store)`. Only refresh and replacement
+share a publication lock. Writers still check the on-disk version under
+the file locks.
+
+Each store retains the last verified policy per origin. A broken edit
+keeps that origin's working source, compiled machine and version, and adds
+diagnostics. A cold process falls through to the next valid origin.
+Deletion removes an override and repair clears its issue on refresh.
+Revisions advance on effective version changes and restart in each store.
+
+The public `PolicySession.layer(directory)` composes the runtime, file
+store, audit sink and guard for normal dispatch. The low-level replacement
+method below is for a trusted host after review. Keep it out of agent tool
+registrations. Use [the review workflow](policy-evolution.md) to collect
+human approval for an Agent proposal.
 
 To commit an approved change in the same session, pass the reviewed source
 and the `snapshot.version` used to prepare it to this Effect.
