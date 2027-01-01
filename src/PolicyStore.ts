@@ -10,8 +10,8 @@ import * as Semaphore from "effect/Semaphore"
 import { hash, randomUUID } from "node:crypto"
 import { constants, type BigIntStats, watchFile, unwatchFile } from "node:fs"
 import * as fs from "node:fs/promises"
-import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { policyPaths } from "./stateclause/PolicyFiles.ts"
+import { dirname } from "node:path"
 import {
   defaultSnapshot,
   PolicyError,
@@ -253,16 +253,9 @@ export const layer = (
     Effect.gen(function* () {
       const runtime = yield* StateClauseRuntime
       const publications = yield* Semaphore.make(1)
-      const local = resolve(options.directory ?? process.cwd(), ".clanka")
-      const config = resolve(options.home ?? homedir(), ".config")
-      const project: Location = {
-        origin: "project",
-        file: join(local, "policy.sc"),
-      }
-      const user: Location = {
-        origin: "user",
-        file: join(config, "clanka", "policy.sc"),
-      }
+      const paths = policyPaths(options.directory, options.home)
+      const project: Location = { origin: "project", file: paths.project }
+      const user: Location = { origin: "user", file: paths.user }
       const verified = new Map<Origin, Verified>()
       let active = defaultSnapshot
 
@@ -352,7 +345,7 @@ export const layer = (
       yield* refresh
       return PolicyStore.of({
         current: Effect.sync(() => active),
-        paths: Object.freeze({ project: project.file, user: user.file }),
+        paths,
         refresh,
         replace,
       })
