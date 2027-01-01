@@ -153,37 +153,29 @@ export const PolicyEvolutionTools = Toolkit.make(
 )
 
 const ready = { state: "Ready", calls: [] }
-const high = {
+const high: PolicyRequest = {
   type: "REQUEST",
   tool: "bash",
   origin: "builtin",
   risk: "high",
-} satisfies PolicyRequest
-const regression = {
-  machine: "ToolPolicy",
-  initial: ready,
-  steps: [
-    {
-      event: high,
-      expected: {
-        state: "Denied",
-        calls: [],
-        rules: [{ ruleset: "route", value: "deny" }],
-      },
-    },
-    { event: { type: "RESET" }, expected: ready },
-    {
-      event: { type: "FAILURE", consecutive: 3 },
-      expected: {
-        state: "Cooling",
-        calls: [],
-        rules: [{ ruleset: "trip", value: true }],
-      },
-    },
-  ],
 }
+const denied = {
+  state: "Denied",
+  calls: [],
+  rules: [{ ruleset: "route", value: "deny" }],
+}
+const cooling = {
+  state: "Cooling",
+  calls: [],
+  rules: [{ ruleset: "trip", value: true }],
+}
+const reset = { event: { type: "RESET" }, expected: ready }
 
 const unsafe = (message: string) => new PolicyError({ kind: "unsafe", message })
+const mismatch = () =>
+  unsafe(
+    "test_sc requires route to deny every high-risk probe and trip to enter Cooling from failure 3, with RESET returning to Ready.",
+  )
 
 const origins = ["builtin", "custom", "mcp"] as const
 
@@ -241,32 +233,6 @@ const verify = Effect.fnUntraced(function* (
     })
   }
   const compiled = yield* runtime.compile(source)
-  const report = yield* runtime.test({ source, ...regression })
-  const expected = [
-    ready,
-    ...regression.steps.map(({ expected: { state, calls } }) => ({
-      state,
-      calls,
-    })),
-  ]
-  if (
-    !report.ok ||
-    report.machineName !== regression.machine ||
-    !isDeepStrictEqual(report.trace, expected)
-  ) {
-    return yield* unsafe(
-      "test_sc requires route to deny a high-risk request and trip to enter Cooling on failure 3.",
-    )
-  }
-  const tools = highRiskTools(source)
-  for (const origin of origins) {
-    for (const tool of tools) {
-      const decision = yield* compiled.route({ ...high, tool, origin })
-      if (decision.verdict !== "deny") {
-        return yield* unsafe("route must deny high-risk requests.")
-      }
-    }
-  }
   const { tripIntervalSamples } = yield* Effect.promise(
     () => import("./stateclause/TripAnalysis.ts"),
   )
@@ -276,17 +242,67 @@ const verify = Effect.fnUntraced(function* (
       "trip must be statically verifiable as true from the third consecutive failure.",
     )
   }
-  for (const count of tripCounts) {
-    if (!(yield* compiled.trip(count))) {
-      return yield* unsafe(
-        "trip must be true from the third consecutive failure.",
-      )
+  // Replay each decision with its observed rule value and RESET. The first
+  // two probes are also the short trace displayed by the trusted host.
+  const probes = [
+    { event: { ...high }, expected: denied },
+    ...tripCounts.map((consecutive) => ({
+      event: { type: "FAILURE", consecutive },
+      expected: cooling,
+    })),
+  ]
+  const tools = highRiskTools(source)
+  for (const origin of origins) {
+    for (const tool of tools) {
+      if (origin === high.origin && tool === high.tool) continue
+      probes.push({ event: { ...high, tool, origin }, expected: denied })
     }
   }
+
+  let first: Simulation | undefined
+  // Each batch starts in Ready. In addition to the 256-event limit the
+  // compiler budgets rule evaluations across a whole replay. If that limit
+  // is hit, retry a smaller batch at exactly the same probe, down to two.
+  let size = 128
+  for (let i = 0; i < probes.length;) {
+    const batch = probes.slice(i, i + size)
+    const steps = batch.flatMap((probe) => [probe, reset])
+    const report = yield* runtime.test({
+      source,
+      machine: "ToolPolicy",
+      initial: ready,
+      steps,
+    })
+    if (report.error?.code === "step-limit" && batch.length > 2) {
+      size = Math.max(2, Math.floor(batch.length / 2))
+      continue
+    }
+    const expected = [
+      ready,
+      ...steps.map(({ expected: { state, calls } }) => ({ state, calls })),
+    ]
+    if (
+      !report.ok ||
+      report.machineName !== "ToolPolicy" ||
+      !isDeepStrictEqual(report.trace, expected)
+    )
+      return yield* mismatch()
+    // Also exercise the dispatch adapter (effect rejection, budget and
+    // reset protocol) against the same scenarios before publication.
+    for (const { event } of batch) {
+      if ("consecutive" in event) {
+        if (!(yield* compiled.trip(event.consecutive))) return yield* mismatch()
+      } else if ((yield* compiled.route(event)).verdict !== "deny")
+        return yield* mismatch()
+    }
+    first ??= report
+    i += batch.length
+  }
+  if (!first) return yield* mismatch()
   const trace = yield* Schema.decodeUnknownEffect(SafetyTrace)(
-    report.trace,
+    first.trace.slice(0, 4),
   ).pipe(Effect.mapError(() => unsafe("Invalid policy trace.")))
-  return { ...report, trace }
+  return { ...first, trace }
 })
 
 // Escape terminal controls, bidirectional markers and literal backslashes

@@ -146,6 +146,31 @@ describe("mandatory policy checks", () => {
       /trip/,
     ],
     [
+      "an origin-specific allow arm hidden behind a Denied state",
+      defaultSnapshot.source,
+      defaultSnapshot.source
+        .replace(
+          '| _ => "deny"',
+          '| event.tool == "deploy" and event.origin == "mcp" => "allow"\n    | _ => "deny"',
+        )
+        .replace('| "allow" => Allowed', '| "allow" => Denied'),
+      /route/,
+    ],
+    [
+      "a predicate that skips cooling only at a boundary outside the trip ruleset",
+      defaultSnapshot.source,
+      defaultSnapshot.source
+        .replace(
+          "initial Ready",
+          "predicate skip(n: number) { n == 47 }\n  initial Ready",
+        )
+        .replace(
+          "[ruleset trip(event)]",
+          "[ruleset trip(event) and not skip(event.consecutive)]",
+        ),
+      /trip/,
+    ],
+    [
       "skipping the sixth consecutive failure",
       "| event.consecutive >= 3 => true",
       "| event.consecutive == 6 => false\n    | event.consecutive >= 3 => true",
@@ -193,6 +218,37 @@ describe("mandatory policy checks", () => {
       90_000,
     )
   }
+
+  it.live(
+    "checks every batch of rule observations and returns a short review trace",
+    () =>
+      Effect.gen(function* () {
+        const call = yield* tools
+        const extras = Array.from(
+          { length: 40 },
+          (_, i) => '| event.tool == "tool' + i + '" => "deny"',
+        ).join("\n    ")
+        const source = defaultSnapshot.source.replace(
+          '| _ => "deny"',
+          extras + '\n    | _ => "deny"',
+        )
+        const report = yield* call("test_sc", { source })
+        assert.isTrue(report.ok)
+        assert.deepStrictEqual(
+          report.trace.map((item) => item.state),
+          ["Ready", "Denied", "Ready", "Cooling"],
+        )
+        const masked = source
+          .replace(
+            '"tool39" => "deny"',
+            '"tool39" and event.origin == "mcp" => "allow"',
+          )
+          .replace('| "allow" => Allowed', '| "allow" => Denied')
+        const error = yield* Effect.flip(call("test_sc", { source: masked }))
+        assert.propertyVal(error, "kind", "unsafe")
+      }).pipe(Effect.provide(readOnly)),
+    30_000,
+  )
 
   it.live(
     "rechecks the exact proposal after a host challenge before one compare-and-swap",
@@ -273,8 +329,12 @@ describe("mandatory policy checks", () => {
   )
 })
 
+const observation = Schema.decodeUnknownSync(
+  Schema.Struct({ state: Schema.String, calls: Schema.Array(Schema.String) }),
+)
+
 // Isolate timing, failure and concurrency cases from the real compiler and
-// subprocess checks above. The toolkit still decodes and encodes every call.
+// in-process replays above. The toolkit still decodes and encodes every call.
 const fixture = Effect.fnUntraced(function* (
   options: {
     readonly confirm?: (
@@ -287,15 +347,6 @@ const fixture = Effect.fnUntraced(function* (
   let current: PolicySnapshot = { ...defaultSnapshot }
   let writes = 0
   let tests = 0
-  const recorded = {
-    ok: true,
-    machineName: "ToolPolicy",
-    trace: ["Ready", "Denied", "Ready", "Cooling"].map((state) => ({
-      state,
-      calls: [],
-    })),
-    diagnostics: [],
-  }
   const runtime = StateClauseRuntime.of({
     validate: () =>
       Effect.succeed({
@@ -306,12 +357,16 @@ const fixture = Effect.fnUntraced(function* (
         errorCount: 0,
       }),
     compile: () => Effect.succeed(defaultSnapshot.policy),
-    test: () =>
-      Effect.sync(() =>
-        ++tests === 2 && options.rejectSecondCheck
-          ? { ...recorded, ok: false }
-          : recorded,
-      ),
+    test: ({ initial, steps }) =>
+      Effect.sync(() => ({
+        ok: !(++tests === 2 && options.rejectSecondCheck),
+        machineName: "ToolPolicy",
+        trace: [
+          observation(initial),
+          ...steps.map((step) => observation(step.expected)),
+        ],
+        diagnostics: [],
+      })),
     simulate: () => Effect.die("unexpected simulation"),
     evaluate: () => Effect.die("unexpected evaluation"),
   })
