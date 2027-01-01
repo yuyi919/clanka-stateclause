@@ -3,9 +3,9 @@ import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import * as fs from "node:fs/promises"
-import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
 import { parsePatch } from "../ApplyPatch.ts"
+import * as Environment from "../Environment.ts"
 import type { PolicyPaths } from "./Policy.ts"
 
 /** The same per-call working directory used by the executor and file tools. */
@@ -16,12 +16,19 @@ export class CurrentDirectory extends Context.Service<
 
 export const policyPaths = (
   directory = process.cwd(),
-  home = homedir(),
+  home = Environment.systemHome(),
 ): PolicyPaths =>
   Object.freeze({
     project: resolve(directory, ".clanka", "policy.sc"),
     user: resolve(home, ".config", "clanka", "policy.sc"),
   })
+
+export const sessionPolicyPaths = (directory?: string, home?: string) =>
+  home === undefined
+    ? Effect.map(Environment.localHome, (profile) =>
+        policyPaths(directory, profile),
+      )
+    : Effect.succeed(policyPaths(directory, home))
 
 export const mutatesFiles = (tool: string) =>
   tool === "writeFile" ||
@@ -156,10 +163,14 @@ export const targetsPolicy = Effect.fnUntraced(function* (
     yield* Effect.serviceOption(CurrentDirectory),
     () => (paths ? dirname(dirname(paths.project)) : process.cwd()),
   )
+  const protectedPaths =
+    paths ??
+    (yield* sessionPolicyPaths(cwd).pipe(Effect.orElseSucceed(() => undefined)))
+  if (!protectedPaths) return true
   return yield* Effect.tryPromise(async () => {
     const targets = destinations(tool, params)
       .filter(Predicate.isString)
       .map((path) => resolve(cwd, path))
-    return targets.length > 0 && reserved(targets, paths ?? policyPaths(cwd))
+    return targets.length > 0 && reserved(targets, protectedPaths)
   }).pipe(Effect.orElseSucceed(() => true))
 })

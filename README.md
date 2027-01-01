@@ -23,6 +23,13 @@ commands from your project root. `clanka policy validate path/to/draft.sc`
 checks a draft without installing it. These inspection commands work
 without a model or credentials.
 
+Clanka uses the first non-empty home setting in this order — `HOME`,
+`USERPROFILE`, then `HOMEDRIVE` together with `HOMEPATH`. On Windows you can
+leave `HOME` unset. By default the CLI cache, ACP sessions and user MCP
+configuration live under `~/.config/clanka`. Set `XDG_CONFIG_HOME` to move
+those files to `$XDG_CONFIG_HOME/clanka`. User policies and skills stay
+under the home directory.
+
 ## Tool policy and review
 
 CLI and ACP sessions start in **strict** mode. A session loads the first
@@ -299,7 +306,8 @@ entirely. The format is the one Claude Code and Cursor use:
 
 A server with a `command` runs over stdio, one with a `url` over HTTP.
 `${VAR}` and `${VAR:-default}` are expanded in `command`, `args`, `env`, `cwd`,
-`url` and `headers`. A relative `cwd` is relative to the file. `callTimeout`
+`url` and `headers`. `${HOME}` follows the same Windows fallback as the CLI.
+A relative `cwd` is relative to the file. `callTimeout`
 sets a per-call timeout in milliseconds (default 10 minutes). Static headers
 are the only HTTP authentication; OAuth and the SSE transport are not
 supported.

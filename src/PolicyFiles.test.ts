@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, it } from "@effect/vitest"
 import * as Cause from "effect/Cause"
+import * as ConfigProvider from "effect/ConfigProvider"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
@@ -12,7 +13,7 @@ import * as AgentExecutor from "./AgentExecutor.ts"
 import { agentTasksUnavailable } from "./AgentTools.ts"
 import * as DynamicPolicy from "./PolicyStore.ts"
 import { ToolGuardrail } from "./ToolGuardrail.ts"
-import { targetsPolicy } from "./stateclause/PolicyFiles.ts"
+import { sessionPolicyPaths, targetsPolicy } from "./stateclause/PolicyFiles.ts"
 import {
   type AuditEvent,
   AuditSink,
@@ -51,6 +52,41 @@ const fixture = Effect.gen(function* () {
 })
 
 describe("reserved policy files", () => {
+  it.effect(
+    "reserves the session profile independently of XDG and respects an SDK home",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped()
+        const profile = yield* fs.makeTempDirectoryScoped()
+        const override = yield* fs.makeTempDirectoryScoped()
+        const configure = Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromEnv({
+            env: { USERPROFILE: profile, XDG_CONFIG_HOME: directory },
+          }),
+        )
+        const user = join(profile, ".config", "clanka", "policy.sc")
+        assert.isTrue(
+          yield* targetsPolicy(undefined, "writeFile", { path: user }).pipe(
+            configure,
+          ),
+        )
+        assert.isFalse(
+          yield* targetsPolicy(undefined, "writeFile", {
+            path: join(profile, "notes"),
+          }).pipe(configure),
+        )
+        const paths = yield* sessionPolicyPaths(directory, override).pipe(
+          configure,
+        )
+        assert.strictEqual(
+          paths.user,
+          join(override, ".config", "clanka", "policy.sc"),
+        )
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
   it.live("reserves the entry, target and parents of redirected policies", () =>
     Effect.gen(function* () {
       const { fs, directory, project, user } = yield* fixture

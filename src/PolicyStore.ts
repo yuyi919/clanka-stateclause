@@ -10,8 +10,8 @@ import * as Semaphore from "effect/Semaphore"
 import { hash, randomUUID } from "node:crypto"
 import { constants, type BigIntStats, watchFile, unwatchFile } from "node:fs"
 import * as fs from "node:fs/promises"
-import { policyPaths } from "./stateclause/PolicyFiles.ts"
 import { dirname } from "node:path"
+import { sessionPolicyPaths } from "./stateclause/PolicyFiles.ts"
 import {
   defaultSnapshot,
   PolicyError,
@@ -253,7 +253,10 @@ export const layer = (
     Effect.gen(function* () {
       const runtime = yield* StateClauseRuntime
       const publications = yield* Semaphore.make(1)
-      const paths = policyPaths(options.directory, options.home)
+      const paths = yield* sessionPolicyPaths(
+        options.directory,
+        options.home,
+      ).pipe(Effect.orDie)
       const project: Location = { origin: "project", file: paths.project }
       const user: Location = { origin: "user", file: paths.user }
       const verified = new Map<Origin, Verified>()

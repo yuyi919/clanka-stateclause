@@ -5,7 +5,6 @@
  * @since 1.0.0
  */
 /** @effect-diagnostics schemaNumber:off */
-import * as Config from "effect/Config"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
@@ -23,12 +22,8 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import { AuthCodeHandler } from "./AuthCodeHandler.ts"
+import * as Environment from "./Environment.ts"
 
-// Client credentials belong to the installation. Only read them on sign-in or refresh.
-const OAuthClient = Config.all({
-  id: Config.NonEmptyString("CLANKA_ANTIGRAVITY_CLIENT_ID"),
-  secret: Config.Redacted("CLANKA_ANTIGRAVITY_CLIENT_SECRET"),
-})
 const SCOPES = [
   "https://www.googleapis.com/auth/cloud-platform",
   "https://www.googleapis.com/auth/userinfo.email",
@@ -198,23 +193,24 @@ export class AntigravityAuth extends Context.Service<
       ),
     )
 
-    const oauthClient = OAuthClient.parse(
-      yield* ConfigProvider.ConfigProvider,
-    ).pipe(
-      Effect.filterOrFail(
-        ({ id, secret }) =>
-          id.trim() !== "" && Redacted.value(secret).trim() !== "",
-        () => new Error("Empty OAuth configuration"),
-      ),
-      Effect.mapError(
-        () =>
-          new AntigravityAuthError({
-            reason: "LoginFailed",
-            message:
-              "Set CLANKA_ANTIGRAVITY_CLIENT_ID and CLANKA_ANTIGRAVITY_CLIENT_SECRET to sign in or refresh",
-          }),
-      ),
-    )
+    // Read the installation credentials only on sign-in or refresh.
+    const oauthClient = Environment.antigravityClient
+      .parse(yield* ConfigProvider.ConfigProvider)
+      .pipe(
+        Effect.filterOrFail(
+          ({ id, secret }) =>
+            id.trim() !== "" && Redacted.value(secret).trim() !== "",
+          () => new Error("Empty OAuth configuration"),
+        ),
+        Effect.mapError(
+          () =>
+            new AntigravityAuthError({
+              reason: "LoginFailed",
+              message:
+                "Set CLANKA_ANTIGRAVITY_CLIENT_ID and CLANKA_ANTIGRAVITY_CLIENT_SECRET to sign in or refresh",
+            }),
+        ),
+      )
     const requestToken = (
       client: {
         readonly id: string

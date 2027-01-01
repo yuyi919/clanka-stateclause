@@ -16,10 +16,10 @@ const source = defaultSnapshot.source.replace(
   '| event.tool == "readFile" => "deny"\n    | event.risk',
 )
 
-const dispatch = `
+const dispatch = (policyFile: string) => `
 try { console.log(await readFile({path:"sample", lineNumbers:false})) } catch (e) { console.log(String(e)) }
 try { console.log(await mcp.fixture.ping({})) } catch (e) { console.log(String(e)) }
-try { await writeFile({path:".clanka/policy.sc", content:"sensitive-data"}) } catch (e) { console.log(String(e)) }
+try { await writeFile({path:${JSON.stringify(policyFile)}, content:"sensitive-data"}) } catch (e) { console.log(String(e)) }
 `
 
 const evolve = `
@@ -114,12 +114,15 @@ const provider = (script: string) =>
 const run = Effect.fnUntraced(function* (
   host: "cli" | "acp" | "evolve",
   mode: PolicyMode,
+  profileOnly = false,
 ) {
   const fs = yield* FileSystem.FileSystem
   const home = yield* fs.makeTempDirectoryScoped()
   const directory = join(home, "project")
-  const file = join(directory, ".clanka", "policy.sc")
   const config = join(home, ".config")
+  const file = profileOnly
+    ? join(config, "clanka", "policy.sc")
+    : join(directory, ".clanka", "policy.sc")
   yield* fs.makeDirectory(join(config, "clanka"), { recursive: true })
   const key = encodeURIComponent("models-dev/https://models.dev/api.json")
   yield* fs.writeFileString(
@@ -150,10 +153,16 @@ const run = Effect.fnUntraced(function* (
   )
   const fixture = { type: "http", url: mcp.url }
   yield* fs.writeFileString(
-    join(directory, ".mcp.json"),
+    profileOnly
+      ? join(config, "clanka", "mcp.json")
+      : join(directory, ".mcp.json"),
     JSON.stringify({ mcpServers: { fixture } }),
   )
-  const model = yield* provider(host === "evolve" ? evolve : dispatch)
+  const model = yield* provider(
+    host === "evolve"
+      ? evolve
+      : dispatch(profileOnly ? file : ".clanka/policy.sc"),
+  )
   const args =
     host === "acp"
       ? ["acp", "--model", "openai-compat/offline", "--trust-all-tools"]
@@ -168,14 +177,13 @@ const run = Effect.fnUntraced(function* (
         ]
   if (mode === "audit") args.push("--policy-mode", "audit")
   args.push("--api-url", model.url, "--api-key", "test-only")
-  const { stdout, stderr } = yield* Effect.promise(async (signal) => {
+  const result = yield* Effect.promise(async (signal) => {
     const child = spawn(process.execPath, [cli, ...args], {
       // A distinct ACP process cwd catches accidental process-wide discovery.
       cwd: host === "acp" ? home : directory,
       env: {
-        HOME: home,
+        ...(!profileOnly && { HOME: home, XDG_CONFIG_HOME: config }),
         USERPROFILE: home,
-        XDG_CONFIG_HOME: config,
         NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE,
         ...(mode === "off" && { CLANKA_POLICY_MODE: "off" }),
       },
@@ -220,12 +228,21 @@ const run = Effect.fnUntraced(function* (
         if (id === 4) child.stdin.end()
       }
       assert.strictEqual((await closed)[0], 0, stderr)
-      return { stdout, stderr }
+      return { stdout, stderr, sessionId }
     } finally {
       child.kill()
     }
   })
+  const { stdout, stderr, sessionId } = result
   assert.strictEqual(model.calls(), 2)
+  if (profileOnly && host === "acp") {
+    assert.isNotEmpty(sessionId)
+    assert.isTrue(
+      yield* fs.exists(
+        join(config, "clanka", "sessions", sessionId + ".jsonl"),
+      ),
+    )
+  }
   assert.strictEqual(yield* fs.readFileString(file), source)
   assert.notInclude(stdout, "clanka.tool")
   assert.notInclude(stderr, "sensitive-data")
@@ -252,7 +269,9 @@ const run = Effect.fnUntraced(function* (
   if (mode === "off") return assert.isEmpty(events)
   assert.isTrue(
     events.every(
-      (event) => event.mode === mode && event.version.startsWith("project:"),
+      (event) =>
+        event.mode === mode &&
+        event.version.startsWith(profileOnly ? "user:" : "project:"),
     ),
   )
   assert.strictEqual(new Set(events.map((event) => event.version)).size, 1)
@@ -270,6 +289,18 @@ const run = Effect.fnUntraced(function* (
 })
 
 describe("policy at the public process boundary", () => {
+  for (const host of ["cli", "acp"] as const) {
+    it.live(
+      host +
+        " discovers user files with USERPROFILE and no HOME or XDG_CONFIG_HOME",
+      () =>
+        run(host, "strict", true).pipe(
+          Effect.scoped,
+          Effect.provide(NodeServices.layer),
+        ),
+      60_000,
+    )
+  }
   for (const host of ["cli", "acp", "evolve"] as const) {
     for (const mode of ["strict", "audit", "off"] as const) {
       if (host === "evolve" && mode !== "strict") continue

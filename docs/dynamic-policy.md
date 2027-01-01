@@ -10,7 +10,9 @@ StateClause document, in this order.
 3. The bundled [default policy](../policies/default.sc).
 
 The first applicable document determines the policy. There is no parent
-directory search or rule merging. The user policy path stays under the home
+directory search or rule merging. An explicit SDK `home` takes precedence.
+Otherwise Clanka tries `HOME`, `USERPROFILE`, then `HOMEDRIVE` plus `HOMEPATH`,
+and finally the OS account's home. The user policy path stays under that
 directory even when `XDG_CONFIG_HOME` changes the model cache location. Use
 regular UTF-8 files and real policy directories. Clanka rejects symlinks at the
 file or policy directory.

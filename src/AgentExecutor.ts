@@ -2,7 +2,6 @@
  * @since 1.0.0
  */
 import * as NodeConsole from "node:console"
-import * as NodeOs from "node:os"
 import * as NodeVm from "node:vm"
 import { Writable } from "node:stream"
 import { Worker } from "node:worker_threads"
@@ -31,6 +30,7 @@ import {
 import { protect, ToolGuardrail } from "./ToolGuardrail.ts"
 import * as Image from "./Image.ts"
 import { ToolkitRenderer } from "./ToolkitRenderer.ts"
+import * as Environment from "./Environment.ts"
 import * as AgentEnvironment from "./AgentEnvironment.ts"
 import * as AgentSkills from "./AgentSkills.ts"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
@@ -461,7 +461,13 @@ const makeLocalWith = Effect.fnUntraced(function* <
   // Skills are read with readFile, so there are none without it.
   const offersSkills =
     options.discoverEnvironment !== false && "readFile" in tools.tools
-  const home = homeDirectory()
+  const home =
+    options.discoverEnvironment === false
+      ? Option.none<string>()
+      : yield* Effect.option(Environment.localHome)
+  const hermesHome = offersSkills
+    ? yield* Environment.hermesHome
+    : Option.none<string>()
   const discoverAt = (cwd: string) =>
     options.discoverEnvironment === false
       ? Effect.succeed<AgentEnvironment.Discovered>({
@@ -756,7 +762,7 @@ const makeLocalWith = Effect.fnUntraced(function* <
         ? yield* AgentSkills.discover({
             directory: options.directory,
             homeDirectory: home,
-            hermesHome: Option.fromNullishOr(process.env.HERMES_HOME),
+            hermesHome,
           }).pipe(
             Effect.provideService(FileSystem.FileSystem, fs),
             Effect.provideService(Path.Path, pathService),
@@ -1740,16 +1746,6 @@ const inspectOptions = {
   colors: false,
   compact: true,
   breakLength: Infinity,
-}
-
-const homeDirectory = (): Option.Option<string> => {
-  const fromEnv = process.env.HOME
-  if (fromEnv) return Option.some(fromEnv)
-  try {
-    return Option.some(NodeOs.homedir())
-  } catch {
-    return Option.none()
-  }
 }
 
 const makeConsole = Effect.fn(function* (

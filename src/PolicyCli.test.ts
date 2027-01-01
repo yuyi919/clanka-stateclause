@@ -40,7 +40,7 @@ describe("clanka policy", () => {
                     signal,
                     // The model cache can't be created under an ordinary file.
                     env: {
-                      HOME: home,
+                      USERPROFILE: home,
                       XDG_CONFIG_HOME: project,
                       NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE,
                     },

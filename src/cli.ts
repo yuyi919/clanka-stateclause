@@ -16,6 +16,7 @@ import * as Agent from "./Agent.ts"
 import * as Antigravity from "./Antigravity.ts"
 import { AntigravityAuth } from "./AntigravityAuth.ts"
 import * as Compaction from "./Compaction.ts"
+import * as Environment from "./Environment.ts"
 import * as McpConfig from "./McpConfig.ts"
 import * as McpServers from "./McpServers.ts"
 import * as ModelLayer from "./ModelLayer.ts"
@@ -177,13 +178,13 @@ const auxiliaryModel = (options: {
 
 const subagentModel = auxiliaryModel({
   name: "subagent-model",
-  env: "CLANKA_SUBAGENT_MODEL",
+  env: Environment.cli.subagentModel,
   description: "Run sub-agents on this model instead of the agent's model.",
 })
 
 const summarizerModel = auxiliaryModel({
   name: "summarizer-model",
-  env: "CLANKA_SUMMARIZER_MODEL",
+  env: Environment.cli.summarizerModel,
   description:
     "Summarize the history for compaction with this model instead of the agent's model.",
 })
@@ -214,17 +215,17 @@ const model = Flag.String("model").pipe(Flag.withAlias("m"), Flag.optional)
 
 const apiKey = Flag.Redacted("api-key").pipe(
   Flag.withDescription(
-    "API key for the openai API-key mode and the openai-compat provider (defaults to CLANKA_OPENAI_API_KEY)",
+    `API key for the openai API-key mode and the openai-compat provider (defaults to ${Environment.cli.apiKey})`,
   ),
-  Flag.withFallbackConfig(Config.Redacted("CLANKA_OPENAI_API_KEY")),
+  Flag.withFallbackConfig(Config.Redacted(Environment.cli.apiKey)),
   Flag.optional,
 )
 
 const apiUrl = Flag.String("api-url").pipe(
   Flag.withDescription(
-    "API base URL for the openai API-key mode and the openai-compat provider (defaults to CLANKA_OPENAI_API_URL or https://api.openai.com/v1). When set, the models it lists at /models are offered as openai-compat models.",
+    `API base URL for the openai API-key mode and the openai-compat provider (defaults to ${Environment.cli.apiUrl} or https://api.openai.com/v1). When set, the models it lists at /models are offered as openai-compat models.`,
   ),
-  Flag.withFallbackConfig(Config.String("CLANKA_OPENAI_API_URL")),
+  Flag.withFallbackConfig(Config.String(Environment.cli.apiUrl)),
   Flag.optional,
 )
 
@@ -246,10 +247,10 @@ const openAiCompatModels = (flags: {
 // OpenAI's `priority` service tier.
 const fast = Flag.Boolean("fast").pipe(
   Flag.withDescription(
-    "Use OpenAI fast mode (the priority service tier) for faster responses at a higher cost. Applies to the openai provider only; also CLANKA_FAST=true.",
+    `Use OpenAI fast mode (the priority service tier) for faster responses at a higher cost. Applies to the openai provider only; also ${Environment.cli.fast}=true.`,
   ),
   Flag.withFallbackConfig(
-    Config.Boolean("CLANKA_FAST").pipe(Config.withDefault(false)),
+    Config.Boolean(Environment.cli.fast).pipe(Config.withDefault(false)),
   ),
 )
 
@@ -258,13 +259,12 @@ const prompt = Flag.String("prompt").pipe(
   Flag.optional,
 )
 
-// Kill switch: `--no-compaction` or CLANKA_COMPACTION=false.
 const compaction = Flag.Boolean("compaction").pipe(
   Flag.withDescription(
-    "Auto-compact the conversation history when it nears the context window. Disable with --no-compaction or CLANKA_COMPACTION=false; the execute output cap stays on.",
+    `Auto-compact the conversation history when it nears the context window. Disable with --no-compaction or ${Environment.cli.compaction}=false; the execute output cap stays on.`,
   ),
   Flag.withFallbackConfig(
-    Config.Boolean("CLANKA_COMPACTION").pipe(Config.withDefault(true)),
+    Config.Boolean(Environment.cli.compaction).pipe(Config.withDefault(true)),
   ),
 )
 
@@ -291,7 +291,7 @@ const tokens = (options: {
 
 const compactionThreshold = tokens({
   name: "compaction-threshold",
-  env: "CLANKA_COMPACTION_THRESHOLD",
+  env: Environment.cli.compactionThreshold,
   description:
     "Compact once the context exceeds this many tokens, or the context window minus its reserve when that is lower.",
   defaultValue: Compaction.defaultConfig.thresholdTokens,
@@ -308,20 +308,19 @@ const compactionConfig = (flags: {
 
 const fetch = Flag.Boolean("fetch").pipe(
   Flag.withDescription(
-    "Expose the global Fetch API to scripts. Disable with --no-fetch or CLANKA_FETCH=false.",
+    `Expose the global Fetch API to scripts. Disable with --no-fetch or ${Environment.cli.fetch}=false.`,
   ),
   Flag.withFallbackConfig(
-    Config.Boolean("CLANKA_FETCH").pipe(Config.withDefault(true)),
+    Config.Boolean(Environment.cli.fetch).pipe(Config.withDefault(true)),
   ),
 )
 
-// Kill switch: `--no-mcp` or CLANKA_MCP=false.
 const mcp = Flag.Boolean("mcp").pipe(
   Flag.withDescription(
-    "Start the MCP servers from ~/.config/clanka/mcp.json, ./.mcp.json and --mcp-config. Disable with --no-mcp or CLANKA_MCP=false.",
+    `Start the MCP servers from ~/.config/clanka/mcp.json, ./.mcp.json and --mcp-config. Disable with --no-mcp or ${Environment.cli.mcp}=false.`,
   ),
   Flag.withFallbackConfig(
-    Config.Boolean("CLANKA_MCP").pipe(Config.withDefault(true)),
+    Config.Boolean(Environment.cli.mcp).pipe(Config.withDefault(true)),
   ),
 )
 
@@ -344,26 +343,14 @@ const mcpSummary = (
     )
     .join(", ")}`
 
-const configDirectory = Effect.gen(function* () {
-  const path = yield* Path.Path
-  const configHome = yield* Config.NonEmptyString("XDG_CONFIG_HOME").pipe(
-    Config.orElse(() =>
-      Config.NonEmptyString("HOME").pipe(
-        Config.map((home) => path.join(home, ".config")),
-      ),
-    ),
-  )
-  return path.join(configHome, "clanka")
-})
-
 const Kvs = Layer.unwrap(
-  Effect.map(configDirectory, KeyValueStore.layerFileSystem),
+  Effect.map(Environment.configDirectory, KeyValueStore.layerFileSystem),
 ).pipe(Layer.provide(NodeServices.layer))
 
 const AcpSessions = Layer.unwrap(
   Effect.gen(function* () {
     const path = yield* Path.Path
-    const directory = yield* configDirectory
+    const directory = yield* Environment.configDirectory
     return AcpSessionStore.layerFileSystem(path.join(directory, "sessions"))
   }),
 ).pipe(Layer.provide(NodeServices.layer))
@@ -371,7 +358,7 @@ const AcpSessions = Layer.unwrap(
 const acpModel = Flag.String("model").pipe(
   Flag.withAlias("m"),
   Flag.withDescription(
-    "Default model as <provider>/<model>[/<effort>], e.g. openai/gpt-6-astra/medium. Without an effort, uses CLANKA_REASONING, or medium.",
+    `Default model as <provider>/<model>[/<effort>], e.g. openai/gpt-6-astra/medium. Without an effort, uses ${Environment.cli.reasoning}, or medium.`,
   ),
   Flag.withSchema(ModelId),
   Flag.withDefault("openai/gpt-6-astra"),
@@ -386,10 +373,10 @@ const acpModel = Flag.String("model").pipe(
 
 const policyMode = Flag.Literals("policy-mode", PolicyMode.literals).pipe(
   Flag.withDescription(
-    "Tool policy (strict by default, or CLANKA_POLICY_MODE). Policy files remain reserved in all modes.",
+    `Tool policy (strict by default, or ${Environment.cli.policyMode}). Policy files remain reserved in all modes.`,
   ),
   Flag.withFallbackConfig(
-    Config.schema(PolicyMode, "CLANKA_POLICY_MODE").pipe(
+    Config.schema(PolicyMode, Environment.cli.policyMode).pipe(
       Config.withDefault(PolicySession.defaultMode),
     ),
   ),
@@ -404,9 +391,10 @@ const trustAllTools = Flag.Boolean("trust-all-tools").pipe(
 
 // The effort for an `acp` --model without one. Read even when --model has an
 // effort, so an invalid value always fails startup.
-const reasoning = Config.schema(Acp.ThoughtLevel, "CLANKA_REASONING").pipe(
-  Config.withDefault("medium"),
-)
+const reasoning = Config.schema(
+  Acp.ThoughtLevel,
+  Environment.cli.reasoning,
+).pipe(Config.withDefault("medium"))
 
 // Keep the model cache and interactive provider setup out of offline commands.
 const AgentServices = Layer.mergeAll(

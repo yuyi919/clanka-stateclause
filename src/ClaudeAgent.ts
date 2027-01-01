@@ -30,6 +30,7 @@ import * as Path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import packageJson from "../package.json" with { type: "json" }
 import { AgentModelConfig } from "./Agent.ts"
+import * as Environment from "./Environment.ts"
 import * as Image from "./Image.ts"
 
 /**
@@ -111,7 +112,7 @@ export const queryOptions = (options: {
   ...effortOptions(options.effort),
   systemPrompt: { type: "custom", prompt: systemText(options.prompt) },
   env: {
-    ...process.env,
+    ...Environment.childEnvironment(),
     ...isolationEnv,
     CLAUDE_AGENT_SDK_CLIENT_APP: `clanka/${packageJson.version}`,
   },
@@ -648,20 +649,18 @@ const isExecutable = (path: string) => {
   }
 }
 
-const findExecutable = Effect.suspend(() => {
-  const found =
-    process.env.CLANKA_CLAUDE_PATH ||
-    (process.env.PATH ?? "")
-      .split(Path.delimiter)
-      .flatMap((dir) => executableNames.map((name) => Path.join(dir, name)))
-      .find(isExecutable)
-  return found === undefined
-    ? Effect.fail(
-        unknownError(
-          "Claude Code was not found. Install Claude Code and run `claude auth login`, or set CLANKA_CLAUDE_PATH.",
-        ),
-      )
-    : Effect.succeed(found)
+const findExecutable = Effect.gen(function* () {
+  const override = yield* Environment.claudePath
+  if (Option.isSome(override)) return override.value
+  const found = (yield* Environment.executablePath)
+    .split(Path.delimiter)
+    .filter((dir) => dir.length > 0)
+    .flatMap((dir) => executableNames.map((name) => Path.join(dir, name)))
+    .find(isExecutable)
+  if (found !== undefined) return found
+  return yield* unknownError(
+    "Claude Code was not found. Install Claude Code and run `claude auth login`, or set CLANKA_CLAUDE_PATH.",
+  )
 })
 
 const compareVersions = (a: string, b: string) => {

@@ -8,7 +8,6 @@
  *
  * @since 1.0.0
  */
-import * as Config from "effect/Config"
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
@@ -16,6 +15,7 @@ import * as Option from "effect/Option"
 import * as Path from "effect/Path"
 import * as Schema from "effect/Schema"
 import * as Struct from "effect/Struct"
+import * as Environment from "./Environment.ts"
 import type * as McpServers from "./McpServers.ts"
 
 /**
@@ -84,20 +84,12 @@ export const load = Effect.fnUntraced(function* (options: {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
 
-  const configHome = yield* Config.NonEmptyString("XDG_CONFIG_HOME").pipe(
-    Config.orElse(() =>
-      Config.NonEmptyString("HOME").pipe(
-        Config.map((home) => path.join(home, ".config")),
-      ),
-    ),
-    Config.option,
-    Effect.orElseSucceed(() => Option.none<string>()),
-  )
+  const configDirectory = yield* Effect.option(Environment.configDirectory)
   const sources = [
-    ...Option.match(configHome, {
+    ...Option.match(configDirectory, {
       onNone: () => [],
-      onSome: (home) => [
-        { file: path.join(home, "clanka", "mcp.json"), required: false },
+      onSome: (directory) => [
+        { file: path.join(directory, "mcp.json"), required: false },
       ],
     }),
     { file: path.join(options.cwd, ".mcp.json"), required: false },
@@ -202,18 +194,12 @@ class MissingVariable extends Data.TaggedError("MissingVariable")<{
 
 const variablePattern = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g
 
-const lookup = (name: string) =>
-  Config.String(name).pipe(
-    Config.option,
-    Effect.orElseSucceed(() => Option.none<string>()),
-  )
-
 const expand = Effect.fnUntraced(function* (text: string) {
   let result = ""
   let last = 0
   for (const match of text.matchAll(variablePattern)) {
     const [whole, name, fallback] = match
-    const value = Option.filter(yield* lookup(name!), (value) =>
+    const value = Option.filter(yield* Environment.variable(name!), (value) =>
       fallback === undefined ? true : value !== "",
     )
     if (Option.isNone(value) && fallback === undefined) {

@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest"
 import { vi } from "vitest"
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient"
 import * as NodeServices from "@effect/platform-node/NodeServices"
+import * as ConfigProvider from "effect/ConfigProvider"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
@@ -99,39 +100,21 @@ const discoverWithHermes = (
   })
 
 const withLocalExecutor = <A, E, R>(
-  roots: { readonly project: string; readonly home: string },
-  hermesHome: string | undefined,
+  directory: string,
+  env: Record<string, string>,
   effect: Effect.Effect<A, E, R>,
 ) =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          const previous = {
-            HOME: process.env.HOME,
-            HERMES_HOME: process.env.HERMES_HOME,
-          }
-          process.env.HOME = roots.home
-          if (hermesHome === undefined) delete process.env.HERMES_HOME
-          else process.env.HERMES_HOME = hermesHome
-          return previous
-        }),
-        (previous) =>
-          Effect.sync(() => {
-            for (const key of ["HOME", "HERMES_HOME"] as const) {
-              if (previous[key] === undefined) delete process.env[key]
-              else process.env[key] = previous[key]
-            }
-          }),
-      )
-      return yield* effect.pipe(
-        Effect.provide(
-          AgentExecutor.layerLocal({ directory: roots.project }).pipe(
-            Layer.provide(NodeHttpClient.layerUndici),
-          ),
-        ),
-      )
-    }),
+  effect.pipe(
+    Effect.provide(
+      AgentExecutor.layerLocal({ directory }).pipe(
+        Layer.provide(NodeHttpClient.layerUndici),
+      ),
+    ),
+    Effect.provideService(
+      ConfigProvider.ConfigProvider,
+      ConfigProvider.fromEnv({ env }),
+    ),
+    Effect.scoped,
   )
 
 describe("AgentSkills", () => {
@@ -290,8 +273,8 @@ describe("AgentSkills", () => {
             "Workspace reference instructions.",
           )
           yield* withLocalExecutor(
-            roots,
-            roots.hermes,
+            roots.project,
+            { HOME: roots.home, HERMES_HOME: roots.hermes },
             Effect.gen(function* () {
               const executor = yield* AgentExecutor.AgentExecutor
               const capabilities = yield* executor.capabilities
@@ -344,8 +327,11 @@ describe("AgentSkills", () => {
               skillFile("proj", "Project"),
             )
             const capabilities = yield* withLocalExecutor(
-              roots,
-              hermesHome,
+              roots.project,
+              {
+                HOME: roots.home,
+                ...(hermesHome !== undefined && { HERMES_HOME: hermesHome }),
+              },
               AgentExecutor.AgentExecutor.pipe(
                 Effect.flatMap((executor) => executor.capabilities),
               ),
@@ -871,6 +857,31 @@ body`,
     ).pipe(Effect.provide(NodeServices.layer)),
   )
 
+  it.effect(
+    "uses the session profile for user skills independently of the config root",
+    () =>
+      withRoots(
+        Effect.fnUntraced(function* (roots) {
+          const location = yield* writeSkill(
+            roots.home,
+            "profile",
+            skillFile("profile", "Windows user skill"),
+          )
+          const capabilities = yield* withLocalExecutor(
+            roots.project,
+            { USERPROFILE: roots.home, XDG_CONFIG_HOME: roots.project },
+            AgentExecutor.AgentExecutor.pipe(
+              Effect.flatMap((executor) => executor.capabilities),
+            ),
+          )
+          assert.deepStrictEqual(
+            capabilities.skills.map((skill) => skill.location),
+            [location],
+          )
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  )
+
   it.effect("makeLocal exposes skills through capabilities", () =>
     withRoots(
       Effect.fnUntraced(function* (roots) {
@@ -887,8 +898,8 @@ body`,
         yield* writeSkill(roots.project, "broken", "---\nnope\n---")
 
         const capabilities = yield* withLocalExecutor(
-          roots,
-          undefined,
+          roots.project,
+          { HOME: roots.home },
           AgentExecutor.AgentExecutor.pipe(
             Effect.flatMap((executor) => executor.capabilities),
           ),
@@ -999,8 +1010,8 @@ describe("Agent skills catalog", () => {
       withRoots(
         Effect.fnUntraced(function* (roots) {
           const capabilities = yield* withLocalExecutor(
-            roots,
-            roots.hermes,
+            roots.project,
+            { HOME: roots.home, HERMES_HOME: roots.hermes },
             AgentExecutor.AgentExecutor.pipe(
               Effect.flatMap((executor) => executor.capabilities),
             ),

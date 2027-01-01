@@ -151,6 +151,32 @@ describe("McpConfig", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 
+  it.live(
+    "expands HOME from the Windows profile even with a separate config root",
+    () =>
+      Effect.gen(function* () {
+        const profile = "C:\\Users\\Clanka User"
+        const { config } = yield* load(
+          {
+            user: {
+              mcpServers: {
+                local: {
+                  command: "node",
+                  args: ["${HOME}", "${HOME:-other}", "${USERPROFILE}"],
+                },
+              },
+            },
+          },
+          { env: { USERPROFILE: profile, HOME: "" } },
+        )
+        assert.deepNestedPropertyVal(config, "local.args", [
+          profile,
+          profile,
+          profile,
+        ])
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
   it.live("expands environment variables before decoding", () =>
     Effect.gen(function* () {
       const { config } = yield* load(

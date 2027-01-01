@@ -42,6 +42,7 @@ import * as SchemaRepresentation from "effect/SchemaRepresentation"
 import * as Stream from "effect/Stream"
 import type { LoopToolHandlers } from "./AgentExecutor.ts"
 import { defaultMcpCallTimeout, type ImageAttachment } from "./AgentTools.ts"
+import * as Environment from "./Environment.ts"
 import * as Image from "./Image.ts"
 import * as TypeBuilder from "./TypeBuilder.ts"
 
@@ -361,7 +362,10 @@ const toEntry = (
           const transport = new StdioClientTransport({
             command: entry.command,
             args: [...(entry.args ?? [])],
-            env: { ...processEnv(), ...unwrapRecord(entry.env) },
+            env: {
+              ...Environment.childEnvironment(),
+              ...unwrapRecord(entry.env),
+            },
             cwd: NodePath.resolve(process.cwd(), entry.cwd ?? "."),
             stderr: "pipe",
           })
@@ -422,14 +426,6 @@ class HttpTransport extends StreamableHTTPClientTransport {
     this.reconnection.maxRetries = 0
     return super.close()
   }
-}
-
-const processEnv = (): Record<string, string> => {
-  const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined) env[key] = value
-  }
-  return env
 }
 
 const unwrapRecord = (
